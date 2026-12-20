@@ -1,0 +1,136 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+func baseEnv(t *testing.T) {
+	t.Setenv("BM_ENV", "development")
+	t.Setenv("BM_DATABASE_URL", "postgres://x@127.0.0.1/db")
+	t.Setenv("BM_REDIS_URL", "redis://127.0.0.1:6379/0")
+	t.Setenv("BM_TOKEN_SEED", strings.Repeat("ab", 32))
+	t.Setenv("BM_FIELD_KEY", "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=")
+	t.Setenv("BM_INDEX_KEY", "ZmVkY2JhOTg3NjU0MzIxMGZlZGNiYTk4NzY1NDMyMTA=")
+}
+
+func TestLoadDevelopment(t *testing.T) {
+	baseEnv(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.TokenSeed) != 32 || len(c.FieldKey) != 32 || c.HTTPAddr != ":8080" {
+		t.Fatalf("config: %+v", c)
+	}
+}
+
+func TestSecretsFromFiles(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("BM_DATABASE_URL", "")
+	f := filepath.Join(t.TempDir(), "db_url")
+	if err := os.WriteFile(f, []byte("postgres://from-file/db\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BM_DATABASE_URL_FILE", f)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.DatabaseURL != "postgres://from-file/db" {
+		t.Fatalf("secret file not read: %q", c.DatabaseURL)
+	}
+}
+
+func TestBadKeysAreRefused(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("BM_TOKEN_SEED", "short")
+	if _, err := Load(); err == nil || !strings.Contains(err.Error(), "BM_TOKEN_SEED") {
+		t.Fatalf("short seed accepted: %v", err)
+	}
+}
+
+// Production refuses to start without every provider and with test-only
+// overrides (no silent half-configured launch).
+func TestProductionRequiresEverything(t *testing.T) {
+	baseEnv(t)
+	t.Setenv("BM_ENV", "production")
+	t.Setenv("BM_R2_ENDPOINT", "http://localhost:9000")
+	_, err := Load()
+	if err == nil {
+		t.Fatal("incomplete production config accepted")
+	}
+	for _, name := range []string{"BM_ZEPTOMAIL_TOKEN", "BM_CASHFREE_SECRET_KEY", "BM_APPCHECK_PROJECT_NUMBER", "BM_R2_ENDPOINT override"} {
+		if !strings.Contains(err.Error(), name) {
+			t.Errorf("missing check for %s", name)
+		}
+	}
+	// Only the active gateway's keys are required: Razorpay is not in use.
+	if strings.Contains(err.Error(), "BM_RAZORPAY") {
+		t.Errorf("Razorpay keys required while Cashfree takes payments: %v", err)
+	}
+}
+
+// The active payment gateway decides which keys production needs; an
+// unknown gateway is refused.
+func TestProductionPaymentGateway(t *testing.T) {
+	for _, c := range []struct{ gateway, want, notWant string }{
+		{"razorpay", "BM_RAZORPAY_WEBHOOK_SECRET", "BM_CASHFREE_SECRET_KEY"},
+		{"stripe", `BM_PAYMENT_GATEWAY "stripe"`, ""},
+	} {
+		baseEnv(t)
+		t.Setenv("BM_ENV", "production")
+		t.Setenv("BM_PAYMENT_GATEWAY", c.gateway)
+		_, err := Load()
+		if err == nil || !strings.Contains(err.Error(), c.want) || (c.notWant != "" && strings.Contains(err.Error(), c.notWant)) {
+			t.Errorf("%s: %v", c.gateway, err)
+		}
+	}
+}
+
+// A secret file that is named and cannot be read stops the start: the
+// environment value is not used in its place.
+func TestUnreadableSecretFileIsRefused(t *testing.T) {
+	baseEnv(t)
+	missing := filepath.Join(t.TempDir(), "not-mounted")
+	t.Setenv("BM_CASHFREE_SECRET_KEY", "from-the-environment")
+	t.Setenv("BM_CASHFREE_SECRET_KEY_FILE", missing)
+	t.Setenv("BM_TOKEN_SEED_FILE", missing)
+	_, err := Load()
+	if err == nil {
+		t.Fatal("a missing secret file was ignored")
+	}
+	for _, want := range []string{"BM_CASHFREE_SECRET_KEY_FILE cannot be read", "BM_TOKEN_SEED_FILE cannot be read"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Fatalf("error does not name the file: %v", err)
+		}
+	}
+	if strings.Contains(err.Error(), "from-the-environment") {
+		t.Fatal("the error shows a secret")
+	}
+}
+
+// The version is BM_VERSION when the deployment gives one, and otherwise the
+// version written into the binary when it was built ("dev" for a plain
+// build; the Dockerfile sets it with -ldflags).
+func TestVersionComesFromTheBuildUnlessGiven(t *testing.T) {
+	baseEnv(t)
+	c, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if BuildVersion() != "dev" || c.Version != "dev" {
+		t.Fatalf("a plain build: built as %q, version %q", BuildVersion(), c.Version)
+	}
+	buildVersion = "1.4.0"
+	t.Cleanup(func() { buildVersion = "dev" })
+	if c, err = Load(); err != nil || c.Version != "1.4.0" {
+		t.Fatalf("a stamped build: version %q, %v", c.Version, err)
+	}
+	t.Setenv("BM_VERSION", "1.4.1")
+	if c, err = Load(); err != nil || c.Version != "1.4.1" || BuildVersion() != "1.4.0" {
+		t.Fatalf("BM_VERSION given: version %q, built as %q, %v", c.Version, BuildVersion(), err)
+	}
+}

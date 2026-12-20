@@ -1,0 +1,62 @@
+# BricksMela server (Go API, migrations, deploy files, photo safety service).
+
+# Secrets never belong in the repository. Only the *.example files are kept.
+.env
+.env.*
+*.env
+!*.env.example
+!.env.example
+.dev.vars
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+service-account*.json
+*credentials*.json
+
+# Go build output, test binaries, coverage and profiles
+/bin/
+/dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.prof
+*.pprof
+*.trace
+coverage.*
+vendor/
+
+# Python (photo safety service)
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.onnx
+*.traineddata
+
+# Local databases, dumps and backups
+pgdata/
+*.dump
+*.sql.gz
+*.bak
+
+# Cloudflare worker (support email)
+node_modules/
+.wrangler/
+
+# Local tools, logs, editors and OS files
+.tools/
+*.log
+tmp/
+.idea/
+.vscode/
+*.iml
+*.swp
+.DS_Store
+Thumbs.db

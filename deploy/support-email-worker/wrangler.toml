@@ -1,0 +1,10 @@
+# Cloudflare Email Worker for support@bricksmela.com (SUP-02).
+# Deploy: npx wrangler deploy; then route support@ to this worker in
+# Cloudflare Email Routing. Secret: npx wrangler secret put SUPPORT_EMAIL_SECRET
+name = "bricksmela-support-email"
+main = "worker.js"
+compatibility_date = "2026-11-01"
+
+[vars]
+API_URL = "https://api.bricksmela.com"
+FALLBACK_ADDRESS = "support-fallback@bricksmela.com"

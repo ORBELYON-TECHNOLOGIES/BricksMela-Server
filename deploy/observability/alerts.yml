@@ -1,0 +1,121 @@
+# Alerts (section 32.4), evaluated by vmalert against VictoriaMetrics.
+groups:
+  - name: bricksmela
+    rules:
+      - alert: HighErrorRate
+        # PERF-04: server errors under 0.1% of requests.
+        expr: |
+          sum(rate(bm_http_requests_total{status="5xx"}[5m]))
+            / clamp_min(sum(rate(bm_http_requests_total[5m])), 1) > 0.001
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "Server errors above 0.1% of requests" }
+
+      - alert: SearchSlow
+        # Section 22: search first page p95 under 60 ms (server).
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(bm_http_request_duration_seconds_bucket{route="/v1/listings/search"}[10m]))) > 0.06
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "Search p95 above 60 ms" }
+
+      - alert: ApiDown
+        expr: up{job="api"} == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "An API instance is not answering" }
+
+      - alert: DiskSeventyPercent
+        expr: |
+          1 - node_filesystem_avail_bytes{mountpoint="/",fstype!="tmpfs"} / node_filesystem_size_bytes{mountpoint="/",fstype!="tmpfs"} > 0.70
+        for: 15m
+        labels: { severity: warn }
+        annotations: { summary: "Disk above 70%" }
+
+      - alert: WalArchiveStale
+        # DR-01: recovery point under 5 minutes.
+        # Reported by the API from pg_stat_archiver; -1 means never archived.
+        expr: bm_postgres_wal_archive_age_seconds > 300 or bm_postgres_wal_archive_age_seconds == -1
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "WAL not archived for over 5 minutes" }
+
+      - alert: PostgresDown
+        expr: pg_up == 0
+        for: 1m
+        labels: { severity: page }
+        annotations: { summary: "PostgreSQL is down" }
+
+      - alert: WorkerDown
+        # Nothing is sent, checked, renewed or reconciled while it is down.
+        expr: up{job="worker"} == 0
+        for: 3m
+        labels: { severity: page }
+        annotations: { summary: "The worker is not answering" }
+
+      - alert: JobsNotWorked
+        # A due job normally starts within a second (push hand-off: 500 ms).
+        expr: max(bm_jobs_oldest_waiting_seconds) > 300
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "A background job has waited over 5 minutes to start" }
+
+      - alert: JobsGivenUp
+        # A job that failed every attempt: a refund, a mandate cancellation or
+        # a message that will not happen without someone looking at it.
+        expr: max(bm_jobs_discarded) > 0
+        for: 1m
+        labels: { severity: warn }
+        annotations: { summary: "Background jobs were given up after their last attempt (river_job, state discarded)" }
+
+      - alert: DatabasePoolWaits
+        # Requests queue for a connection: the pool or the CPU is too small
+        # for the traffic, or a slow query holds connections.
+        expr: sum by (instance) (rate(bm_db_pool_wait_seconds_total[5m])) > 0.5
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "Queries wait for a free database connection" }
+
+      - alert: GoroutinesRising
+        expr: bm_go_goroutines > 5000
+        for: 15m
+        labels: { severity: warn }
+        annotations: { summary: "A process holds over 5,000 goroutines (possible leak)" }
+
+      - alert: ProviderBreakerOpen
+        # An outside payment or messaging service failed five calls in a row
+        # and is not being called (it is tried again every 30 seconds).
+        # Payments are not moved to another gateway while this lasts.
+        expr: max by (provider) (bm_provider_breaker_open) == 1
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "Calls to {{ $labels.provider }} keep failing; the circuit breaker is open" }
+
+      - alert: PaymentWebhooksFailing
+        # Signed payment events could not be processed (the gateway retries),
+        # or events arrive with a wrong signature (wrong secret, or forgery).
+        expr: sum by (gateway, outcome) (increase(bm_payment_webhooks_total{outcome=~"failed|badSignature"}[15m])) > 5
+        for: 5m
+        labels: { severity: page }
+        annotations: { summary: "Payment webhooks from {{ $labels.gateway }} are {{ $labels.outcome }}" }
+
+      - alert: PaymentsFoundByReconciliation
+        # Paid orders that neither the app nor a webhook reported: webhooks
+        # are probably not arriving. Buyers got their plan late (up to 10 min).
+        expr: sum(increase(bm_reconciliation_orders_total{outcome="paidFound"}[1h])) > 5
+        labels: { severity: warn }
+        annotations: { summary: "Reconciliation is finding payments the webhooks did not report" }
+
+      - alert: RefundsFailing
+        expr: sum(increase(bm_refunds_total{event="failed"}[1h])) > 0
+        labels: { severity: warn }
+        annotations: { summary: "A refund was refused by the payment gateway" }
+
+      - alert: DatabaseRolePrivileged
+        # The API or the worker connects as a superuser or as the owner of
+        # the tables: db_url holds the owner's URL instead of bricksmela_app's
+        # (OPERATIONS.md, section 1).
+        expr: max(bm_db_role_privileged) == 1
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "The application connects to PostgreSQL with a role that can change the schema" }

@@ -1,0 +1,459 @@
+// Package loadtest drives the API with a realistic mix of reads at a fixed
+// arrival rate and checks the result against the SRS load and speed targets
+// (PERF-01, PERF-03, PERF-04; section 22). It is used by cmd/loadtest on a
+// test server and by the backend's own speed test on this machine.
+//
+// Requests leave on schedule whether or not earlier ones have answered (an
+// open loop), and each latency counts from the moment its request was due,
+// so a slow server cannot hide its queue ("coordinated omission").
+package loadtest
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"net/http"
+	"net/url"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+// Config is one run.
+type Config struct {
+	BaseURL  string        // e.g. https://staging-api.bricksmela.com/v1
+	Rate     int           // requests per second
+	Duration time.Duration // measured period
+	Warmup   time.Duration // run before measuring (fills caches)
+	// MaxInFlight caps requests open at once; a request due while the cap
+	// is reached is counted as dropped (the client, not the server, is full).
+	MaxInFlight int
+	Devices     int // distinct app installs to present (X-Device-Id)
+	// SpreadNetworks gives each device its own network address through the
+	// CF-Connecting-IP header. Only a server that trusts that header from
+	// this client uses it (the backend's own tests); behind Cloudflare the
+	// header is replaced, so run the generator from several machines there.
+	SpreadNetworks bool
+	Client         *http.Client
+	Seed           uint64
+}
+
+// Kind is one type of request in the mix.
+type Kind string
+
+const (
+	SearchLocality Kind = "search: locality, Best Match"
+	SearchSorted   Kind = "search: locality, other sorts"
+	SearchCity     Kind = "search: whole city"
+	SearchState    Kind = "search: whole state"
+	SearchNext     Kind = "search: next page"
+	Details        Kind = "listing details (free preview)"
+	Suggest        Kind = "place suggestions"
+	Count          Kind = "live count"
+	Helpers        Kind = "search helpers"
+	AppConfig      Kind = "app config"
+)
+
+// mix is the realistic share of each request (section 18 journeys: most
+// traffic is searching, scrolling, opening listings and typing places).
+var mix = []struct {
+	kind   Kind
+	weight int
+}{
+	{SearchLocality, 26}, {SearchSorted, 8}, {SearchCity, 6}, {SearchState, 2}, {SearchNext, 10}, {Details, 22},
+	{Suggest, 14}, {Count, 7}, {Helpers, 3}, {AppConfig, 2},
+}
+
+// Targets are the server-time p95 limits of section 22 where the SRS states
+// one; other kinds are reported without a limit.
+var Targets = map[Kind]time.Duration{
+	Suggest: 3 * time.Millisecond, Count: 50 * time.Millisecond, Helpers: 25 * time.Millisecond, SearchNext: 5 * time.Millisecond,
+}
+
+// MaxErrorRate is PERF-04: server errors under 0.1% of requests.
+const MaxErrorRate = 0.001
+
+// Stats is the outcome for one kind of request.
+type Stats struct {
+	Kind        Kind
+	Requests    int
+	Errors      int // 5xx and network failures
+	RateLimited int // 429: raise rate.scrapePer5Minutes on a test server
+	Latency     []time.Duration
+	ServerTime  []time.Duration
+}
+
+// Report is a whole run.
+type Report struct {
+	Config   Config
+	Kinds    []*Stats
+	Sent     int
+	Dropped  int
+	Elapsed  time.Duration
+	Failures []string
+}
+
+// target is the data a run needs: real places and listings of the server.
+type target struct {
+	localities []string
+	cities     []string
+	states     []string
+	listings   []string
+	cursors    []string
+	words      []string
+}
+
+// Run discovers places and listings on the server, then drives the mix.
+func Run(ctx context.Context, cfg Config) (*Report, error) {
+	if cfg.Rate <= 0 || cfg.Duration <= 0 {
+		return nil, errors.New("loadtest: rate and duration must be positive")
+	}
+	if cfg.MaxInFlight <= 0 {
+		cfg.MaxInFlight = max(64, cfg.Rate)
+	}
+	if cfg.Devices <= 0 {
+		cfg.Devices = 5000
+	}
+	if cfg.Client == nil {
+		cfg.Client = &http.Client{Timeout: 10 * time.Second, Transport: &http.Transport{
+			MaxIdleConns: cfg.MaxInFlight, MaxIdleConnsPerHost: cfg.MaxInFlight, IdleConnTimeout: 90 * time.Second}}
+	}
+	base := strings.TrimRight(cfg.BaseURL, "/")
+	t, err := discover(ctx, cfg.Client, base)
+	if err != nil {
+		return nil, err
+	}
+	// #nosec G404 -- a seeded generator for the traffic mix, not for secrets
+	rng := rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15))
+	devices := make([]string, cfg.Devices)
+	networks := make([]string, cfg.Devices)
+	for i := range devices {
+		devices[i] = fmt.Sprintf("%032x", rng.Uint64()^uint64(i)<<20)
+		if cfg.SpreadNetworks {
+			networks[i] = fmt.Sprintf("10.%d.%d.%d", i>>16&255, i>>8&255, i&255)
+		}
+	}
+	stats := map[Kind]*Stats{}
+	for _, m := range mix {
+		stats[m.kind] = &Stats{Kind: m.kind}
+	}
+	var mu sync.Mutex
+	var sent, dropped atomic.Int64
+	sem := make(chan struct{}, cfg.MaxInFlight)
+	var wg sync.WaitGroup
+	var pickMu sync.Mutex
+
+	fire := func(due time.Time, measure bool) {
+		pickMu.Lock()
+		kind := pick(rng)
+		path := t.path(kind, rng)
+		d := rng.IntN(len(devices))
+		device, network := devices[d], networks[d]
+		pickMu.Unlock()
+		select {
+		case sem <- struct{}{}:
+		default:
+			if measure {
+				dropped.Add(1)
+			}
+			return
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+			status, server := get(ctx, cfg.Client, base+path, device, network)
+			if !measure {
+				return
+			}
+			sent.Add(1)
+			latency := time.Since(due)
+			mu.Lock()
+			defer mu.Unlock()
+			s := stats[kind]
+			s.Requests++
+			switch {
+			case status == http.StatusTooManyRequests:
+				s.RateLimited++
+			case status == 0 || status >= 500:
+				s.Errors++
+			default:
+				s.Latency = append(s.Latency, latency)
+				if server > 0 {
+					s.ServerTime = append(s.ServerTime, server)
+				}
+			}
+		}()
+	}
+
+	interval := time.Second / time.Duration(cfg.Rate)
+	start := time.Now()
+	end := start.Add(cfg.Warmup + cfg.Duration)
+	measureFrom := start.Add(cfg.Warmup)
+	for n := 0; ; n++ {
+		due := start.Add(time.Duration(n) * interval)
+		if !due.Before(end) || ctx.Err() != nil {
+			break
+		}
+		if wait := time.Until(due); wait > 0 {
+			time.Sleep(wait)
+		}
+		fire(due, !due.Before(measureFrom))
+	}
+	wg.Wait()
+	r := &Report{Config: cfg, Sent: int(sent.Load()), Dropped: int(dropped.Load()), Elapsed: cfg.Duration}
+	for _, m := range mix {
+		r.Kinds = append(r.Kinds, stats[m.kind])
+	}
+	r.judge()
+	return r, nil
+}
+
+func pick(rng *rand.Rand) Kind {
+	total := 0
+	for _, m := range mix {
+		total += m.weight
+	}
+	n := rng.IntN(total)
+	for _, m := range mix {
+		if n < m.weight {
+			return m.kind
+		}
+		n -= m.weight
+	}
+	return mix[0].kind
+}
+
+var sorts = []string{"newest", "rentLowToHigh", "rentHighToLow", "nearest", "ratingHighToLow"}
+
+func (t *target) path(k Kind, rng *rand.Rand) string {
+	rent := strconv.Itoa(800_000 + rng.IntN(4_000_000))
+	loc := func() string { return t.localities[rng.IntN(len(t.localities))] }
+	switch k {
+	case SearchLocality:
+		return "/listings/search?placeId=" + url.QueryEscape(loc()) + "&radiusKm=5&rentMaxPaise=" + rent
+	case SearchSorted:
+		return "/listings/search?placeId=" + url.QueryEscape(loc()) + "&sort=" + sorts[rng.IntN(len(sorts))] + "&rentMaxPaise=" + rent
+	case SearchCity:
+		if len(t.cities) > 0 {
+			return "/listings/search?placeId=" + url.QueryEscape(t.cities[rng.IntN(len(t.cities))]) + "&rentMaxPaise=" + rent
+		}
+		return "/listings/search?placeId=" + url.QueryEscape(loc())
+	case SearchState:
+		if len(t.states) > 0 {
+			return "/listings/search?placeId=" + url.QueryEscape(t.states[rng.IntN(len(t.states))]) + "&rentMaxPaise=" + rent
+		}
+		return "/listings/search?placeId=" + url.QueryEscape(loc())
+	case SearchNext:
+		if len(t.cursors) > 0 {
+			return t.cursors[rng.IntN(len(t.cursors))]
+		}
+		return "/listings/search?placeId=" + url.QueryEscape(loc())
+	case Details:
+		if len(t.listings) > 0 {
+			return "/listings/" + t.listings[rng.IntN(len(t.listings))]
+		}
+		return "/config"
+	case Suggest:
+		w := t.words[rng.IntN(len(t.words))]
+		return "/locations/suggest?q=" + url.QueryEscape(w[:min(len(w), 2+rng.IntN(5))])
+	case Count:
+		return "/listings/search/count?placeId=" + url.QueryEscape(loc()) + "&bhk=bhk2&rentMaxPaise=" + rent
+	case Helpers:
+		if len(t.cities) > 0 {
+			return "/search/helpers?cityId=" + strings.TrimPrefix(t.cities[rng.IntN(len(t.cities))], "city:")
+		}
+		return "/search/helpers"
+	default:
+		return "/config"
+	}
+}
+
+// discover finds places through suggestions and listings through searches.
+func discover(ctx context.Context, c *http.Client, base string) (*target, error) {
+	t := &target{}
+	seen := map[string]bool{}
+	inStates := map[string]bool{}
+	for _, q := range []string{"sa", "ko", "ma", "ra", "ba", "na", "ga", "pa", "de", "mu", "ch", "be", "hy", "pu", "ah", "ja", "lu", "ka"} {
+		var res struct {
+			Items []struct {
+				ID, Name, Kind, State string
+			} `json:"items"`
+		}
+		if err := getJSON(ctx, c, base+"/locations/suggest?q="+q, &res); err != nil {
+			return nil, fmt.Errorf("loadtest: place suggestions: %w", err)
+		}
+		for _, p := range res.Items {
+			if seen[p.ID] {
+				continue
+			}
+			seen[p.ID] = true
+			t.words = append(t.words, strings.ToLower(p.Name))
+			if p.State != "" {
+				inStates[strings.ToLower(p.State)] = true
+			}
+			switch p.Kind {
+			case "locality", "area", "landmark":
+				t.localities = append(t.localities, p.ID)
+			case "city":
+				t.cities = append(t.cities, p.ID)
+			}
+		}
+	}
+	if len(t.localities) == 0 {
+		return nil, errors.New("loadtest: the server suggests no localities; is it seeded?")
+	}
+	// The states of the places found, among the search area picker's choices.
+	var regions struct {
+		States []struct {
+			ID, Name string
+		} `json:"states"`
+	}
+	if err := getJSON(ctx, c, base+"/locations/regions", &regions); err != nil {
+		return nil, fmt.Errorf("loadtest: search areas: %w", err)
+	}
+	for _, s := range regions.States {
+		if inStates[strings.ToLower(s.Name)] {
+			t.states = append(t.states, s.ID)
+		}
+	}
+	for _, place := range append(slices.Clone(t.cities), t.localities[:min(len(t.localities), 20)]...) {
+		var page struct {
+			Items []struct {
+				ID string `json:"id"`
+			} `json:"items"`
+			NextCursor string `json:"nextCursor"`
+		}
+		if err := getJSON(ctx, c, base+"/listings/search?placeId="+url.QueryEscape(place), &page); err != nil {
+			continue
+		}
+		for _, it := range page.Items {
+			t.listings = append(t.listings, it.ID)
+		}
+		if page.NextCursor != "" {
+			t.cursors = append(t.cursors, "/listings/search?placeId="+url.QueryEscape(place)+"&cursor="+url.QueryEscape(page.NextCursor))
+		}
+	}
+	if len(t.words) == 0 {
+		t.words = []string{"salt"}
+	}
+	return t, nil
+}
+
+func getJSON(ctx context.Context, c *http.Client, u string, v any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Device-Id", "0123456789abcdef0123456789abcdef")
+	res, err := c.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("%s: status %d", u, res.StatusCode)
+	}
+	return json.NewDecoder(io.LimitReader(res.Body, 4<<20)).Decode(v)
+}
+
+// get sends one request and returns its status and the server's own time
+// (Server-Timing app;dur=...), or 0 for a network failure.
+func get(ctx context.Context, c *http.Client, u, device, network string) (int, time.Duration) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return 0, 0
+	}
+	req.Header.Set("X-Device-Id", device)
+	if network != "" {
+		req.Header.Set("CF-Connecting-IP", network)
+	}
+	req.Header.Set("X-Client-Version", "loadtest")
+	res, err := c.Do(req)
+	if err != nil {
+		return 0, 0
+	}
+	_, _ = io.Copy(io.Discard, res.Body)
+	_ = res.Body.Close()
+	return res.StatusCode, serverTiming(res.Header.Get("Server-Timing"))
+}
+
+func serverTiming(h string) time.Duration {
+	_, v, ok := strings.Cut(h, "dur=")
+	if !ok {
+		return 0
+	}
+	ms, err := strconv.ParseFloat(strings.TrimSpace(strings.Split(v, ",")[0]), 64)
+	if err != nil || ms < 0 {
+		return 0
+	}
+	return time.Duration(ms * float64(time.Millisecond))
+}
+
+// Percentile is the p-th percentile (0 to 100) of values, nearest rank.
+func Percentile(values []time.Duration, p float64) time.Duration {
+	if len(values) == 0 {
+		return 0
+	}
+	s := slices.Clone(values)
+	sort.Slice(s, func(i, j int) bool { return s[i] < s[j] })
+	rank := int(p/100*float64(len(s))+0.999999) - 1
+	return s[min(max(rank, 0), len(s)-1)]
+}
+
+// judge records every target the run missed.
+func (r *Report) judge() {
+	var requests, errs int
+	for _, s := range r.Kinds {
+		requests += s.Requests
+		errs += s.Errors
+		if limit, ok := Targets[s.Kind]; ok && len(s.ServerTime) > 0 {
+			if p95 := Percentile(s.ServerTime, 95); p95 > limit {
+				r.Failures = append(r.Failures, fmt.Sprintf("%s: server p95 %s, target %s", s.Kind, round(p95), limit))
+			}
+		}
+		if s.RateLimited > 0 {
+			r.Failures = append(r.Failures, fmt.Sprintf("%s: %d requests rate limited (raise rate.scrapePer5Minutes on a test server)", s.Kind, s.RateLimited))
+		}
+	}
+	if requests > 0 && float64(errs)/float64(requests) >= MaxErrorRate {
+		r.Failures = append(r.Failures, fmt.Sprintf("server errors %d of %d (%.3f%%), target under 0.1%%", errs, requests, 100*float64(errs)/float64(requests)))
+	}
+	if want := int(float64(r.Config.Rate) * r.Config.Duration.Seconds()); r.Sent < want*99/100 {
+		r.Failures = append(r.Failures, fmt.Sprintf("sent %d of %d requests (%d dropped): the client could not keep the rate", r.Sent, want, r.Dropped))
+	}
+}
+
+func round(d time.Duration) time.Duration { return d.Round(10 * time.Microsecond) }
+
+// String is the report as a table.
+func (r *Report) String() string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d req/s for %s (after %s warm-up): %d sent, %d dropped\n", r.Config.Rate, r.Config.Duration, r.Config.Warmup, r.Sent, r.Dropped)
+	fmt.Fprintf(&b, "%-32s %8s %6s %5s %10s %10s %10s %12s %10s\n", "request", "count", "5xx", "429", "p50", "p95", "p99", "server p95", "target")
+	for _, s := range r.Kinds {
+		target := "-"
+		if t, ok := Targets[s.Kind]; ok {
+			target = t.String()
+		}
+		fmt.Fprintf(&b, "%-32s %8d %6d %5d %10s %10s %10s %12s %10s\n", s.Kind, s.Requests, s.Errors, s.RateLimited,
+			round(Percentile(s.Latency, 50)), round(Percentile(s.Latency, 95)), round(Percentile(s.Latency, 99)),
+			round(Percentile(s.ServerTime, 95)), target)
+	}
+	if len(r.Failures) == 0 {
+		b.WriteString("PASS: every target met\n")
+	} else {
+		b.WriteString("FAIL:\n")
+		for _, f := range r.Failures {
+			b.WriteString("  - " + f + "\n")
+		}
+	}
+	return b.String()
+}

@@ -1,0 +1,21 @@
+# VictoriaMetrics scrape targets (section 32.4). All on the private network.
+global:
+  scrape_interval: 15s
+
+scrape_configs:
+  - job_name: api
+    static_configs:
+      - targets: ["api1:6060", "api2:6060"]
+  # The worker serves the same internal port: its pool, queue and runtime.
+  - job_name: worker
+    static_configs:
+      - targets: ["worker:6060"]
+  - job_name: node
+    static_configs:
+      - targets: ["node-exporter:9100"]
+  - job_name: postgres
+    static_configs:
+      - targets: ["postgres-exporter:9187"]
+  - job_name: redis
+    static_configs:
+      - targets: ["redis-exporter:9121"]

@@ -1,0 +1,55 @@
+# Jaeger v2 (Apache-2.0): traces kept 7 days (OBS-01, PRIV-09). The API sends
+# every span; tail sampling keeps every error, every slow request and 10% of
+# the rest, decided once each trace is complete.
+service:
+  extensions: [jaeger_storage, jaeger_query, healthcheckv2]
+  pipelines:
+    traces:
+      receivers: [otlp]
+      processors: [tail_sampling, batch]
+      exporters: [jaeger_storage_exporter]
+
+extensions:
+  healthcheckv2:
+    use_v2: true
+    http:
+      endpoint: 0.0.0.0:13133
+  jaeger_query:
+    storage:
+      traces: main_store
+  jaeger_storage:
+    backends:
+      main_store:
+        badger:
+          directories:
+            keys: /badger/keys
+            values: /badger/values
+          ephemeral: false
+          ttl:
+            spans: 168h
+
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+
+processors:
+  batch: {}
+  tail_sampling:
+    decision_wait: 10s
+    num_traces: 50000
+    policies:
+      - name: errors
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: slow
+        type: latency
+        latency: { threshold_ms: 500 }
+      - name: ten-percent
+        type: probabilistic
+        probabilistic: { sampling_percentage: 10 }
+
+exporters:
+  jaeger_storage_exporter:
+    trace_storage: main_store

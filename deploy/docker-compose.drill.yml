@@ -1,0 +1,19 @@
+# Restore drill only (ops/restore-drill.sh), never on the live server.
+#
+# A restored cluster has the same system identifier as the live one, and the
+# drill server holds the same backup secrets. With archiving on it would push
+# its own WAL and a new timeline into the live backup repository, and a later
+# real point-in-time restore could follow the drill's history instead of the
+# live server's. So the drill's PostgreSQL runs with archiving off.
+#
+# The worker is given a profile the drill never enables, so no command
+# ("up" without service names included) starts it: it would send real emails
+# and WhatsApp messages and call the payment gateway from the restored data.
+services:
+  postgres:
+    command: ["postgres", "-c", "shared_buffers=1GB", "-c", "effective_cache_size=3GB", "-c", "max_connections=200",
+      "-c", "jit=off", "-c", "log_min_duration_statement=250",
+      "-c", "log_parameter_max_length=0", "-c", "log_parameter_max_length_on_error=0",
+      "-c", "wal_level=replica", "-c", "archive_mode=off"]
+  worker:
+    profiles: ["never-in-a-drill"]

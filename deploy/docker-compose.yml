@@ -1,0 +1,203 @@
+# Stage A deployment on one VPS (section 23): 2 API instances, 1 worker, the
+# photo safety service,
+# PostgreSQL 18 + PostGIS, Redis 8 and Nginx. PostgreSQL and Redis listen
+# only on the private network (SEC-04). Secrets come from files (SEC-05).
+#
+# Every container has a CPU and a memory limit, so one that leaks or spins
+# cannot take the server down with it. They are sized for the Stage A server
+# of the SRS (8 vCPU, 32 GB): this file allows 16.75 GB in all and the
+# observability file 6.75 GB more, which leaves room for the page cache and
+# the system. The CPU limits add up to more than 8 on purpose: they are
+# caps, not reservations. On a different server change them in proportion,
+# and GOMEMLIMIT with them (about 80% of the container's memory).
+name: bricksmela
+
+# Every container logs JSON to rotated files; Fluent Bit ships them to
+# VictoriaLogs (docker-compose.observability.yml).
+x-logging: &logging
+  driver: json-file
+  options: { max-size: "50m", max-file: "5" }
+
+x-backend: &backend
+  image: bricksmela-backend:${BM_VERSION:?set BM_VERSION}
+  env_file: ./bricksmela.env
+  environment: &backend-env
+    BM_VERSION: ${BM_VERSION}
+    # The Go runtime collects harder as it nears this, instead of the kernel
+    # killing the container at mem_limit. (The number of CPUs it uses
+    # follows the cpus limit by itself.)
+    GOMEMLIMIT: 1600MiB
+  mem_limit: 2g
+  cpus: 2.0
+  logging: *logging
+  restart: unless-stopped
+  read_only: true
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  networks: [private]
+  # Longer than the processes' own shutdown (API 20 s, worker 30 s): Docker's
+  # default of 10 s would kill them in the middle of a request or a job.
+  stop_grace_period: 45s
+  # The offline list of common passwords (AUTH-02); the operator supplies
+  # the file (README, "Pending from the owner"). BM_PASSWORD_DENYLIST_FILE
+  # names the path inside the container.
+  volumes: ["./password-denylist.txt:/etc/bricksmela/password-denylist.txt:ro"]
+  secrets: [db_url, redis_url, token_seed, field_key, index_key, zeptomail_token, whatsapp_token, r2_access_key,
+    r2_secret_key, cashfree_secret_key, razorpay_key_secret, razorpay_webhook_secret, google_service_account,
+    turnstile_secret, msg91_authkey, setu_client_secret, support_email_secret]
+  depends_on:
+    postgres: { condition: service_healthy }
+    redis: { condition: service_healthy }
+
+services:
+  # Migrations run as the owner of the schema (db_owner_url). The API and
+  # the worker connect with db_url as bricksmela_app, a role that can read
+  # and write rows and owns nothing (migration 00020; OPERATIONS.md 1).
+  # Only this container is given the owner's URL.
+  migrate:
+    <<: *backend
+    entrypoint: ["/app/migrate", "up"]
+    restart: "no"
+    environment:
+      <<: *backend-env
+      GOMEMLIMIT: 800MiB
+      BM_DATABASE_URL_FILE: /run/secrets/db_owner_url
+    mem_limit: 1g
+    cpus: 1.0
+    secrets: [db_owner_url, redis_url, token_seed, field_key, index_key, zeptomail_token, whatsapp_token, r2_access_key,
+      r2_secret_key, cashfree_secret_key, razorpay_key_secret, razorpay_webhook_secret, google_service_account,
+      turnstile_secret, msg91_authkey, setu_client_secret, support_email_secret]
+
+  api1:
+    <<: *backend
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+  api2:
+    <<: *backend
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+
+  worker:
+    <<: *backend
+    entrypoint: ["/app/worker"]
+    # A service's own environment replaces the shared one: merge it in.
+    environment:
+      <<: *backend-env
+      BM_SAFETY_URL: http://safety:8090
+    depends_on:
+      migrate: { condition: service_completed_successfully }
+      safety: { condition: service_healthy }
+
+  # Photo safety check (MEDIA-07): nudity model and OCR, isolated, internal
+  # network only, no secrets, nothing stored.
+  safety:
+    image: bricksmela-safety:${BM_VERSION:?set BM_VERSION}
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:size=64m"]
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    mem_limit: 1536m
+    cpus: 1.5
+    networks: [private]
+
+  postgres:
+    # PostGIS with pgBackRest (deploy/postgres): continuous WAL archiving to
+    # an encrypted R2 bucket, at least every minute (DR-01).
+    image: bricksmela-postgres:18-3.7
+    restart: unless-stopped
+    logging: *logging
+    env_file: ./secrets/pgbackrest.env
+    environment:
+      POSTGRES_DB: bricksmela
+      POSTGRES_USER: bricksmela
+      POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    secrets: [db_password]
+    command: ["postgres", "-c", "shared_buffers=1GB", "-c", "effective_cache_size=3GB", "-c", "max_connections=200",
+      "-c", "jit=off", "-c", "log_min_duration_statement=250",
+      # Slow and failed statements are logged without their parameter values:
+      # those hold emails, phone hashes and tokens (SEC-08).
+      "-c", "log_parameter_max_length=0", "-c", "log_parameter_max_length_on_error=0",
+      "-c", "wal_level=replica", "-c", "archive_mode=on", "-c", "archive_timeout=60",
+      "-c", "archive_command=pgbackrest --stanza=bricksmela archive-push %p"]
+    volumes: ["pgdata:/var/lib/postgresql"]
+    # shared_buffers (1 GB), the connections' own memory and the page cache
+    # PostgreSQL relies on (effective_cache_size) all count towards this.
+    mem_limit: 8g
+    cpus: 4.0
+    # Time for a clean shutdown checkpoint and the last WAL segment's archive.
+    stop_grace_period: 120s
+    networks: [private]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U bricksmela -d bricksmela"]
+      interval: 5s
+      retries: 20
+
+  redis:
+    image: redis:8.8.4-alpine
+    restart: unless-stopped
+    # The password is read from the secret file at start; it never sits in
+    # this file or the environment.
+    command: ["sh", "-c", "exec redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction --requirepass \"$$(cat /run/secrets/redis_password)\""]
+    secrets: [redis_password]
+    volumes: ["redisdata:/data"]
+    # maxmemory is 512 MB; rewriting the append-only file copies pages on
+    # top of that for a short time.
+    mem_limit: 1g
+    cpus: 1.0
+    networks: [private]
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$(cat /run/secrets/redis_password)\" ping | grep -q PONG"]
+      interval: 5s
+      retries: 20
+
+  nginx:
+    image: nginx:1.30.7-alpine
+    restart: unless-stopped
+    ports: ["443:443"]
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./certs:/etc/nginx/certs:ro
+    mem_limit: 256m
+    cpus: 1.0
+    networks: [private]
+    depends_on: [api1, api2]
+
+networks:
+  private:
+    internal: false
+
+volumes:
+  pgdata:
+  redisdata:
+
+# Encrypted at rest with sops + age; decrypted into these files at deploy.
+secrets:
+  db_password: { file: ./secrets/db_password }
+  # db_url: the application's role, postgres://bricksmela_app:...; read by
+  # the API and the worker. db_owner_url: the owner, postgres://bricksmela:...;
+  # read by migrate only.
+  db_url: { file: ./secrets/db_url }
+  db_owner_url: { file: ./secrets/db_owner_url }
+  redis_password: { file: ./secrets/redis_password }
+  redis_url: { file: ./secrets/redis_url }
+  token_seed: { file: ./secrets/token_seed }
+  field_key: { file: ./secrets/field_key }
+  index_key: { file: ./secrets/index_key }
+  zeptomail_token: { file: ./secrets/zeptomail_token }
+  whatsapp_token: { file: ./secrets/whatsapp_token }
+  r2_access_key: { file: ./secrets/r2_access_key }
+  r2_secret_key: { file: ./secrets/r2_secret_key }
+  # Cashfree takes payments (BM_PAYMENT_GATEWAY=cashfree); its secret key
+  # also signs its webhooks.
+  cashfree_secret_key: { file: ./secrets/cashfree_secret_key }
+  # Razorpay is reserved for the planned move: empty files until then.
+  razorpay_key_secret: { file: ./secrets/razorpay_key_secret }
+  razorpay_webhook_secret: { file: ./secrets/razorpay_webhook_secret }
+  google_service_account: { file: ./secrets/google_service_account.json }
+  turnstile_secret: { file: ./secrets/turnstile_secret }
+  # Code-ready providers: empty files until those features are switched on.
+  msg91_authkey: { file: ./secrets/msg91_authkey }
+  setu_client_secret: { file: ./secrets/setu_client_secret }
+  # Shared with the support Email Worker (deploy/support-email-worker).
+  support_email_secret: { file: ./secrets/support_email_secret }

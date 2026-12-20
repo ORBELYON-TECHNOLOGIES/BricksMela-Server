@@ -1,0 +1,6 @@
+**/*_test.go
+internal/apptest
+internal/testsupport
+deploy
+*.md
+.git

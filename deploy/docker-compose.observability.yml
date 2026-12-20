@@ -1,0 +1,131 @@
+# Monitoring for Stage A (section 32.4, OBS-01), on the same private network:
+#   docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d
+# Metrics: VictoriaMetrics (Apache-2.0) scrapes the API's /metrics, node,
+# PostgreSQL and Redis exporters; vmalert evaluates alerts.yml and notifies
+# through Alertmanager (Apache-2.0). Logs: Fluent Bit (Apache-2.0) ships the
+# containers' JSON logs to VictoriaLogs (Apache-2.0), kept 30 days. Traces:
+# Jaeger v2 (Apache-2.0), kept 7 days. Grafana OSS (AGPL-3.0, internal tool run
+# unmodified, allowed by section 20) shows dashboards. Grafana and Jaeger are
+# reached only through Cloudflare Access (ports bound to 127.0.0.1).
+# Image tags are pinned; Renovate proposes updates and CI pins digests.
+services:
+  jaeger:
+    image: jaegertracing/jaeger:2.4.0
+    mem_limit: 1g
+    cpus: 1.0
+    restart: unless-stopped
+    command: ["--config", "/etc/jaeger/jaeger.yaml"]
+    volumes:
+      - ./observability/jaeger.yaml:/etc/jaeger/jaeger.yaml:ro
+      - jaegerdata:/badger
+    ports: ["127.0.0.1:16686:16686"]
+    networks: [private]
+
+  victoriametrics:
+    image: victoriametrics/victoria-metrics:v1.112.0
+    mem_limit: 2g
+    cpus: 1.0
+    restart: unless-stopped
+    command: ["-promscrape.config=/etc/vm/scrape.yml", "-retentionPeriod=30d", "-storageDataPath=/storage"]
+    volumes:
+      - ./observability/scrape.yml:/etc/vm/scrape.yml:ro
+      - vmdata:/storage
+    networks: [private]
+
+  vmalert:
+    image: victoriametrics/vmalert:v1.112.0
+    mem_limit: 256m
+    cpus: 0.5
+    restart: unless-stopped
+    command: ["-rule=/etc/vm/alerts.yml", "-datasource.url=http://victoriametrics:8428",
+      "-notifier.url=http://alertmanager:9093", "-evaluationInterval=30s"]
+    volumes: ["./observability/alerts.yml:/etc/vm/alerts.yml:ro"]
+    networks: [private]
+
+  alertmanager:
+    image: prom/alertmanager:v0.28.1
+    mem_limit: 256m
+    cpus: 0.5
+    restart: unless-stopped
+    command: ["--config.file=/etc/alertmanager/alertmanager.yml"]
+    volumes: ["./secrets/alertmanager.yml:/etc/alertmanager/alertmanager.yml:ro"]
+    networks: [private]
+
+  victorialogs:
+    image: victoriametrics/victoria-logs:v1.0.0-victorialogs
+    mem_limit: 2g
+    cpus: 1.0
+    restart: unless-stopped
+    command: ["-storageDataPath=/vlogs", "-retentionPeriod=30d"]
+    volumes: ["vlogsdata:/vlogs"]
+    networks: [private]
+
+  fluent-bit:
+    image: fluent/fluent-bit:3.2.8
+    mem_limit: 256m
+    cpus: 0.5
+    restart: unless-stopped
+    volumes:
+      - ./observability/fluent-bit.conf:/fluent-bit/etc/fluent-bit.conf:ro
+      - /var/lib/docker/containers:/var/lib/docker/containers:ro
+    networks: [private]
+
+  grafana:
+    image: grafana/grafana-oss:11.5.2
+    mem_limit: 512m
+    cpus: 1.0
+    restart: unless-stopped
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "false"
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SECURITY_ADMIN_PASSWORD__FILE: /run/secrets/grafana_admin_password
+      GF_ANALYTICS_REPORTING_ENABLED: "false"
+    secrets: [grafana_admin_password]
+    volumes:
+      - ./observability/grafana-datasources.yml:/etc/grafana/provisioning/datasources/datasources.yml:ro
+      - grafanadata:/var/lib/grafana
+    ports: ["127.0.0.1:3000:3000"]
+    networks: [private]
+
+  node-exporter:
+    image: prom/node-exporter:v1.9.0
+    mem_limit: 128m
+    cpus: 0.25
+    restart: unless-stopped
+    command: ["--path.rootfs=/host"]
+    volumes: ["/:/host:ro,rslave"]
+    pid: host
+    networks: [private]
+
+  postgres-exporter:
+    image: prometheuscommunity/postgres-exporter:v0.17.1
+    mem_limit: 128m
+    cpus: 0.25
+    restart: unless-stopped
+    # Its own role (bricksmela_monitor, a member of pg_monitor: it reads
+    # statistics and no table of the application; OPERATIONS.md 1).
+    environment:
+      DATA_SOURCE_NAME_FILE: /run/secrets/db_monitor_url
+    secrets: [db_monitor_url]
+    networks: [private]
+
+  redis-exporter:
+    image: oliver006/redis_exporter:v1.69.0
+    mem_limit: 128m
+    cpus: 0.25
+    restart: unless-stopped
+    environment:
+      REDIS_ADDR: redis://redis:6379
+      REDIS_PASSWORD_FILE: /run/secrets/redis_password
+    secrets: [redis_password]
+    networks: [private]
+
+volumes:
+  jaegerdata:
+  vmdata:
+  vlogsdata:
+  grafanadata:
+
+secrets:
+  grafana_admin_password: { file: ./secrets/grafana_admin_password }
+  db_monitor_url: { file: ./secrets/db_monitor_url }
