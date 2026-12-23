@@ -37,7 +37,7 @@ time what is ready and what is missing, with the command that fixes it.
    - `bm migrate` creates the tables, as the owner of the schema
      (`secrets/db_owner_url`). It needs the database alone, no provider key.
    - `bm db roles` gives the two restricted roles their logins and writes
-     `secrets/db_url` and `secrets/db_monitor_url`. The API and the worker
+     `secrets/db_url` and `secrets/db_monitor_password`. The API and the worker
      connect as `bricksmela_app`, which migration 00020 creates without a
      login: it reads and writes rows and owns nothing, so it cannot change
      the schema, empty a table, or touch the ledger, the signed declarations,
@@ -70,8 +70,11 @@ time what is ready and what is missing, with the command that fixes it.
 7. **Firewall:** `bm firewall apply` lets only Cloudflare's network reach
    port 443 and keeps its address list fresh. Test from outside: the server's
    own address must not answer on 443; the site through Cloudflare must.
-8. **Monitoring:** store `secrets/alertmanager.yml` (start from
-   `observability/alertmanager.example.yml`), then `bm up monitoring`.
+8. **Monitoring:** `bm alerts telegram` sets where alerts go and sends a test
+   message (for email instead, fill in `observability/alertmanager.example.yml`
+   and store it with `bm secret alertmanager.yml`), then `bm up monitoring`.
+   Until the first deploy the alerts `ApiDown` and `WorkerDown` fire: that is
+   the proof that an alert reaches the phone.
    Grafana (127.0.0.1:3000) and Jaeger (127.0.0.1:16686) go behind Cloudflare
    Access through a Cloudflare Tunnel. They are never exposed directly.
 9. **Backups:** `bm backup full`, then `bm backup schedule` installs the

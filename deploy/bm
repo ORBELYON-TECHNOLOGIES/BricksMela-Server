@@ -40,6 +40,7 @@ First setup, in this order
   bm secret <name>          stores a provider key or certificate ("bm secret" lists them)
   bm deploy <version>       starts the API, the worker and Nginx
   bm firewall apply         lets only Cloudflare reach port 443
+  bm alerts telegram        where alerts are sent ("bm alerts test" sends one)
   bm up monitoring          starts metrics, logs, traces and alerts
   bm backup full            first full backup
   bm backup schedule        weekly, daily and monthly backups from now on
@@ -92,6 +93,7 @@ case "$task" in
     esac
     ;;
   secret)   run set-secret.sh "$@" ;;
+  alerts)   run alerts.sh "$@" ;;
   env)      run env.sh "$@" ;;
   build)    run build-images.sh "$@" ;;
   deploy)   run deploy.sh "$@" ;;
@@ -148,6 +150,10 @@ case "$task" in
         step "Starting the monitoring services"
         compose up -d "${monitoring_services[@]}"
         ok "started; Grafana listens on 127.0.0.1:3000 and Jaeger on 127.0.0.1:16686 only"
+        if [[ -z "$(release_current)" ]]; then
+          echo "    Nothing is deployed yet, so the alerts ApiDown and WorkerDown will arrive in"
+          echo "    a few minutes and repeat every 4 hours until: bm deploy <version>"
+        fi
         ;;
       *) die "usage: bm up data | bm up monitoring   (the application is started by: bm deploy <version>)" ;;
     esac

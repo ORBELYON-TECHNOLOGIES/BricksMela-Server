@@ -42,6 +42,9 @@ make grafana_admin_password openssl rand -hex 16
 # passwords above.
 make db_owner_url printf 'postgres://bricksmela:%s@postgres:5432/bricksmela' "$(cat db_password)"
 make redis_url    printf 'redis://:%s@redis:6379/0' "$(cat redis_password)"
+# The Redis metrics exporter reads its password from a JSON file keyed by the
+# address it scrapes (docker-compose.observability.yml).
+make redis_exporter.json printf '{"redis://redis:6379":"%s"}' "$(cat redis_password)"
 
 # The Compose file mounts every provider's secret, so each needs a file: it
 # stays empty until the owner stores the real value.
@@ -54,6 +57,6 @@ for name in *; do printf '    %-28s %s\n' "$name" "$(stat -c %s "$name")"; done
 echo
 echo "    Still to come, each with its own command:"
 echo "      bm backup configure    backup settings (needs the R2 keys)"
-echo "      bm db roles            db_url and db_monitor_url"
+echo "      bm db roles            db_url and db_monitor_password"
 echo "      bm secret <name>       provider keys and certificates (bm secret lists them)"
 echo "    The full list of what is missing:  bm doctor"

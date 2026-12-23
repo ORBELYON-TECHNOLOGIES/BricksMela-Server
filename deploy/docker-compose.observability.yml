@@ -104,9 +104,13 @@ services:
     restart: unless-stopped
     # Its own role (bricksmela_monitor, a member of pg_monitor: it reads
     # statistics and no table of the application; OPERATIONS.md 1).
+    # The exporter builds its connection from these three; it reads the
+    # password from a file, and a whole URL only from the environment.
     environment:
-      DATA_SOURCE_NAME_FILE: /run/secrets/db_monitor_url
-    secrets: [db_monitor_url]
+      DATA_SOURCE_URI: postgres:5432/bricksmela?sslmode=disable
+      DATA_SOURCE_USER: bricksmela_monitor
+      DATA_SOURCE_PASS_FILE: /run/secrets/db_monitor_password
+    secrets: [db_monitor_password]
     networks: [private]
 
   redis-exporter:
@@ -114,10 +118,12 @@ services:
     mem_limit: 128m
     cpus: 0.25
     restart: unless-stopped
+    # Its password file is JSON, {"<address>": "<password>"}, with the
+    # address exactly as in REDIS_ADDR ("bm secrets" writes it).
     environment:
       REDIS_ADDR: redis://redis:6379
-      REDIS_PASSWORD_FILE: /run/secrets/redis_password
-    secrets: [redis_password]
+      REDIS_PASSWORD_FILE: /run/secrets/redis_exporter
+    secrets: [redis_exporter]
     networks: [private]
 
 volumes:
@@ -128,4 +134,5 @@ volumes:
 
 secrets:
   grafana_admin_password: { file: ./secrets/grafana_admin_password }
-  db_monitor_url: { file: ./secrets/db_monitor_url }
+  db_monitor_password: { file: ./secrets/db_monitor_password }
+  redis_exporter: { file: ./secrets/redis_exporter.json }

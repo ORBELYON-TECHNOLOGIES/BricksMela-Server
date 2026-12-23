@@ -2,7 +2,7 @@
 # Gives the two restricted database roles their logins and writes their
 # connection secrets. Run once, after the first "bm migrate".
 #
-#   bm db roles            does nothing when both secrets already exist
+#   bm db roles            gives a login to each role whose secret is missing
 #   bm db roles --rotate   new passwords for both (then: bm deploy <version>)
 #
 # bricksmela_app      the API and the worker. Migration 00020 creates it
@@ -11,7 +11,7 @@
 #                     or touch the ledger, the audit log or the migration
 #                     history.                              -> secrets/db_url
 # bricksmela_monitor  the metrics exporter: statistics only, no table of
-#                     the application.              -> secrets/db_monitor_url
+#                     the application.         -> secrets/db_monitor_password
 #
 # The passwords are made here and never shown.
 . "$(dirname "$0")/lib.sh"
@@ -24,7 +24,12 @@ case "${1:-}" in
   *) die "usage: bm db roles [--rotate]" ;;
 esac
 
-if ! $rotate && [[ -s "$SECRETS_DIR/db_url" && -s "$SECRETS_DIR/db_monitor_url" ]]; then
+# A role is given a login when its secret is missing, and on --rotate.
+set_app=$rotate
+set_monitor=$rotate
+[[ -s "$SECRETS_DIR/db_url" ]] || set_app=true
+[[ -s "$SECRETS_DIR/db_monitor_password" ]] || set_monitor=true
+if ! $set_app && ! $set_monitor; then
   ok "both roles already have their logins (new passwords: bm db roles --rotate)"
   exit 0
 fi
@@ -38,23 +43,6 @@ psql_owner() {
 [[ "$(psql_owner -Atc "SELECT count(*) FROM pg_roles WHERE rolname = 'bricksmela_app'")" == 1 ]] ||
   die "the role bricksmela_app does not exist yet: run the migrations first (bm migrate)"
 
-step "Setting the logins of bricksmela_app and bricksmela_monitor"
-app_password="$(openssl rand -hex 24)"
-monitor_password="$(openssl rand -hex 24)"
-# The statements go in on standard input, so the passwords never appear in a
-# command line; they are hexadecimal, so they need no quoting.
-psql_owner <<SQL
-ALTER ROLE bricksmela_app LOGIN PASSWORD '${app_password}';
-DO \$\$
-BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bricksmela_monitor') THEN
-    CREATE ROLE bricksmela_monitor LOGIN IN ROLE pg_monitor;
-  END IF;
-END
-\$\$;
-ALTER ROLE bricksmela_monitor LOGIN PASSWORD '${monitor_password}';
-SQL
-
 # write_secret <name> <value>: beside the target, then moved into place.
 write_secret() {
   local tmp
@@ -64,11 +52,40 @@ write_secret() {
   own_like_deploy_dir "$tmp"
   mv -f "$tmp" "$SECRETS_DIR/$1"
 }
-write_secret db_url "postgres://bricksmela_app:${app_password}@postgres:5432/bricksmela"
-write_secret db_monitor_url "postgresql://bricksmela_monitor:${monitor_password}@postgres:5432/bricksmela?sslmode=disable"
-unset app_password monitor_password
 
-ok "secrets/db_url and secrets/db_monitor_url written"
-if $rotate; then
+# The statements go in on standard input, so the passwords never appear in a
+# command line; they are hexadecimal, so they need no quoting.
+if $set_app; then
+  step "Setting the login of bricksmela_app"
+  password="$(openssl rand -hex 24)"
+  psql_owner <<SQL
+ALTER ROLE bricksmela_app LOGIN PASSWORD '${password}';
+SQL
+  write_secret db_url "postgres://bricksmela_app:${password}@postgres:5432/bricksmela"
+  ok "secrets/db_url written"
+fi
+if $set_monitor; then
+  step "Setting the login of bricksmela_monitor"
+  password="$(openssl rand -hex 24)"
+  psql_owner <<SQL
+DO \$\$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'bricksmela_monitor') THEN
+    CREATE ROLE bricksmela_monitor LOGIN IN ROLE pg_monitor;
+  END IF;
+END
+\$\$;
+ALTER ROLE bricksmela_monitor LOGIN PASSWORD '${password}';
+SQL
+  # The exporter takes the password alone (DATA_SOURCE_PASS_FILE); the URL
+  # this script wrote before is not read by anything.
+  write_secret db_monitor_password "$password"
+  rm -f "$SECRETS_DIR/db_monitor_url"
+  ok "secrets/db_monitor_password written"
+fi
+unset password
+
+if $rotate && [[ -n "$(release_current)" ]]; then
   echo "    The running services still hold the old passwords: bm deploy $(release_current)"
+  echo "    and for the exporter: bm restart postgres-exporter"
 fi

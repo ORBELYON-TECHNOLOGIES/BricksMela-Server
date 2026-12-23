@@ -120,9 +120,10 @@ check_app() {
 check_monitoring() {
   step "Monitoring"
   need_file "$SECRETS_DIR/grafana_admin_password" "secret grafana_admin_password" "bm secrets"
-  need_file "$SECRETS_DIR/db_monitor_url" "secret db_monitor_url" "bm db roles"
+  need_file "$SECRETS_DIR/db_monitor_password" "secret db_monitor_password" "bm db roles"
+  need_file "$SECRETS_DIR/redis_exporter.json" "secret redis_exporter.json" "bm secrets"
   need_file "$SECRETS_DIR/alertmanager.yml" "secrets/alertmanager.yml (where alerts are sent)" \
-    "bm secret alertmanager.yml   (start from observability/alertmanager.example.yml)"
+    "bm alerts telegram   (or, for email: bm secret alertmanager.yml)"
 }
 
 # Compose reads both files whole, so this is checked once the two files it

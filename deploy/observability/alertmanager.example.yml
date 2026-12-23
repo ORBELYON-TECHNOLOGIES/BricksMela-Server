@@ -1,6 +1,10 @@
 # Where alerts are sent. This is an example: the real file holds a token or a
 # password, so it lives on the server only, as deploy/secrets/alertmanager.yml.
 #
+# For Telegram this file is not needed: "bm alerts telegram" asks for the
+# bot's token, finds the chat and writes the real file. For email, or for
+# both:
+#
 #   1. Copy this file to your computer and fill in one receiver below.
 #   2. On the server:  bm secret alertmanager.yml   (paste it, Enter, Ctrl-D)
 #   3. bm up monitoring   (or: bm restart alertmanager)

@@ -62,6 +62,7 @@ own explanation at the top; `deploy/bm` only names them.
 | `bm secrets export`, `restore <file>` | One encrypted file of the secrets, certificates and settings, to keep off the server; unpacks it on a new server | `secrets-backup.sh` |
 | `bm secret <name>` | Stores a provider key or certificate without showing it | `set-secret.sh` |
 | `bm env` | The settings that are not secret (`bricksmela.env`) | `env.sh` |
+| `bm alerts telegram`, `test` | Sends the server's alerts to a Telegram chat; sends a test message | `alerts.sh` |
 | `bm migrate` | Applies the database migrations | `bm` |
 | `bm db roles` | Logins for the two restricted database roles | `db-roles.sh` |
 | `bm backup …` | Backup settings, repository, backups and their schedule | `backup.sh` |
