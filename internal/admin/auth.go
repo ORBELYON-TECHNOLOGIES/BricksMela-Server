@@ -92,6 +92,12 @@ func (s *Service) staffFor(ctx context.Context) (*Staff, error) {
 
 // require returns the staff member if they hold feature/action.
 func (s *Service) require(ctx context.Context, feature, action string) (*Staff, error) {
+	return s.requireAny(ctx, feature, action)
+}
+
+// requireAny returns the staff member if they hold at least one of the
+// actions of feature.
+func (s *Service) requireAny(ctx context.Context, feature string, actions ...string) (*Staff, error) {
 	st, err := s.staffFor(ctx)
 	if err != nil {
 		return nil, err
@@ -99,7 +105,7 @@ func (s *Service) require(ctx context.Context, feature, action string) (*Staff, 
 	if st.MustChangePassword {
 		return nil, apperr.Msg(apperr.Forbidden, "Please change your temporary password first.")
 	}
-	if !st.Can(feature, action) {
+	if !slices.ContainsFunc(actions, func(action string) bool { return st.Can(feature, action) }) {
 		return nil, apperr.New(apperr.Forbidden)
 	}
 	return st, nil

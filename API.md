@@ -82,11 +82,12 @@ apps make is served.
 - **signed-in user**: 401 without a user's token. What the user may do there (a plan, a
   verified number, the owner of the listing) is decided by the route.
 - **staff with the permission**: 401 without a staff session; a staff member who lacks the
-  route's permission is answered 403 before anything else. Super Admins have every
-  permission.
-- **staff**: 401 without a staff session. The route is either for every staff member (their
-  own account, signing out) or checks the permission after it has read the request, because
-  the permission depends on what is asked (creating or editing, the kind of sanction).
+  route's permission is answered 403 before the request is validated. Where the permission
+  depends on what is asked (creating or editing an entry, suspending or banning a user), a
+  staff member with none of them is refused before the request is read, and the exact one
+  is checked as soon as the request is parsed. Super Admins have every permission.
+- **staff**: 401 without a staff session. The route is for every staff member: their own
+  account and signing out.
 
 ## Service: 2 routes
 
@@ -209,22 +210,22 @@ apps make is served.
 | POST | `/admin/v1/auth/refresh` | open, checks what is sent |  |
 | POST | `/admin/v1/auth/totp` | open, checks what is sent |  |
 | GET | `/admin/v1/content/faq` | staff with the permission |  |
-| POST | `/admin/v1/content/faq` | staff |  |
+| POST | `/admin/v1/content/faq` | staff with the permission |  |
 | DELETE | `/admin/v1/content/faq/{id}` | staff with the permission |  |
 | GET | `/admin/v1/content/legal` | staff with the permission |  |
-| POST | `/admin/v1/content/legal` | staff |  |
+| POST | `/admin/v1/content/legal` | staff with the permission |  |
 | GET | `/admin/v1/content/localities` | staff with the permission |  |
-| POST | `/admin/v1/content/localities` | staff |  |
+| POST | `/admin/v1/content/localities` | staff with the permission |  |
 | GET | `/admin/v1/content/place-requests` | staff with the permission |  |
-| POST | `/admin/v1/content/place-requests/{id}` | staff |  |
+| POST | `/admin/v1/content/place-requests/{id}` | staff with the permission |  |
 | GET | `/admin/v1/content/reason-codes` | staff with the permission |  |
 | POST | `/admin/v1/content/reason-codes` | staff with the permission |  |
 | GET | `/admin/v1/content/ticket-categories` | staff with the permission |  |
-| POST | `/admin/v1/content/ticket-categories` | staff |  |
+| POST | `/admin/v1/content/ticket-categories` | staff with the permission |  |
 | GET | `/admin/v1/content/word-lists/{kind}` | staff with the permission |  |
-| POST | `/admin/v1/content/word-lists/{kind}` | staff |  |
+| POST | `/admin/v1/content/word-lists/{kind}` | staff with the permission |  |
 | GET | `/admin/v1/costs` | staff with the permission |  |
-| PUT | `/admin/v1/costs/{month}/{item}` | staff |  |
+| PUT | `/admin/v1/costs/{month}/{item}` | staff with the permission |  |
 | GET | `/admin/v1/dashboard` | staff with the permission |  |
 | GET | `/admin/v1/me` | staff |  |
 | POST | `/admin/v1/me/password` | staff |  |
@@ -240,7 +241,7 @@ apps make is served.
 | POST | `/admin/v1/prices/{code}/play-synced` | staff with the permission |  |
 | POST | `/admin/v1/prices/{code}/providers` | staff with the permission |  |
 | GET | `/admin/v1/promo` | staff with the permission |  |
-| POST | `/admin/v1/promo` | staff |  |
+| POST | `/admin/v1/promo` | staff with the permission |  |
 | PATCH | `/admin/v1/promo/{code}` | staff with the permission |  |
 | GET | `/admin/v1/refunds` | staff with the permission |  |
 | POST | `/admin/v1/refunds/{id}/approve` | staff with the permission |  |
@@ -251,7 +252,7 @@ apps make is served.
 | GET | `/admin/v1/search/zero-results` | staff with the permission |  |
 | GET | `/admin/v1/security/flags` | staff with the permission |  |
 | GET | `/admin/v1/settings` | staff with the permission |  |
-| PATCH | `/admin/v1/settings/{key}` | staff |  |
+| PATCH | `/admin/v1/settings/{key}` | staff with the permission |  |
 | GET | `/admin/v1/staff` | staff with the permission |  |
 | POST | `/admin/v1/staff` | staff with the permission |  |
 | GET | `/admin/v1/tickets` | staff with the permission |  |
@@ -259,4 +260,4 @@ apps make is served.
 | GET | `/admin/v1/users` | staff with the permission |  |
 | POST | `/admin/v1/users/{id}/data-export` | staff with the permission |  |
 | POST | `/admin/v1/users/{id}/reset-sessions` | staff with the permission |  |
-| POST | `/admin/v1/users/{id}/sanction` | staff |  |
+| POST | `/admin/v1/users/{id}/sanction` | staff with the permission |  |

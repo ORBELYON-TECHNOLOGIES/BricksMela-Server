@@ -16,6 +16,12 @@
 service-account*.json
 *credentials*.json
 
+# Files that exist only on the server, beside the deploy files: decrypted
+# secrets, the TLS certificates and the operator's password list.
+/deploy/secrets/
+/deploy/certs/
+/deploy/password-denylist.txt
+
 # Go build output, test binaries, coverage and profiles
 /bin/
 /dist/

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -73,6 +74,35 @@ func signedIn(next http.Handler) http.Handler {
 	})
 }
 
+// may refuses, before anything of the request is read, a staff member who
+// holds none of the given permissions of feature: they are told 403 whatever
+// they sent, not what the form expects or whether the thing exists. A route
+// has it when its handler has to read the request before it reaches its own
+// permission check. Where the permission depends on what is asked (creating
+// or editing, the kind of sanction) every permission the route can need is
+// listed here, and the handler checks the exact one as soon as it has parsed
+// the request, before it validates it.
+func (h *Handlers) may(feature string, actions ...string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if _, err := h.requireAny(r.Context(), feature, actions...); err != nil {
+				httpx.WriteError(w, r, err)
+				return
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// createOrEdit is the content permission a save needs: "create" without an
+// id, "edit" with one.
+func createOrEdit(id string) string {
+	if id == "" {
+		return "create"
+	}
+	return "edit"
+}
+
 // Mount registers /admin/v1.
 func (h *Handlers) Mount(r chi.Router) {
 	// Signing in is all a caller without a staff session may do.
@@ -85,7 +115,7 @@ func (h *Handlers) Mount(r chi.Router) {
 	r.Post("/me/password", httpx.H(h.handlePassword))
 	r.Get("/dashboard", httpx.H(h.handleDashboard))
 	r.Get("/costs", httpx.H(h.handleCosts))
-	r.Put("/costs/{month}/{item}", httpx.H(h.handleSaveCost))
+	r.With(h.may("settings", "edit")).Put("/costs/{month}/{item}", httpx.H(h.handleSaveCost))
 
 	r.Get("/moderation/queue", httpx.H(h.handleQueue))
 	r.Get("/moderation/queue/{id}", httpx.H(h.handleCase))
@@ -96,7 +126,7 @@ func (h *Handlers) Mount(r chi.Router) {
 	h.mountReports(r)
 
 	r.Get("/users", httpx.H(h.handleUsers))
-	r.Post("/users/{id}/sanction", httpx.H(h.handleSanction))
+	r.With(h.may("users", "edit", "delete")).Post("/users/{id}/sanction", httpx.H(h.handleSanction))
 	r.Post("/users/{id}/reset-sessions", httpx.H(h.handleResetSessions))
 	r.Post("/users/{id}/data-export", httpx.H(h.handleUserExport))
 
@@ -112,31 +142,31 @@ func (h *Handlers) Mount(r chi.Router) {
 	r.Post("/prices/{code}/providers", httpx.H(h.handleProviders))
 	r.Post("/prices/{code}/play-synced", httpx.H(h.handlePlaySynced))
 	r.Get("/promo", httpx.H(h.handlePromos))
-	r.Post("/promo", httpx.H(h.handleSavePromo))
+	r.With(h.may("promoCodes", "create")).Post("/promo", httpx.H(h.handleSavePromo))
 	r.Patch("/promo/{code}", httpx.H(h.handlePausePromo))
 
 	r.Get("/settings", httpx.H(h.handleSettings))
-	r.Patch("/settings/{key}", httpx.H(h.handleSetSetting))
+	r.With(h.may("settings", "edit")).Patch("/settings/{key}", httpx.H(h.handleSetSetting))
 
 	r.Get("/staff", httpx.H(h.handleStaffList))
 	r.Post("/staff", httpx.H(h.handleSaveStaff))
 	r.Get("/audit", httpx.H(h.handleAudit))
 
 	r.Get("/content/faq", httpx.H(h.handleFAQList))
-	r.Post("/content/faq", httpx.H(h.handleSaveFAQ))
+	r.With(h.may("content", "create", "edit")).Post("/content/faq", httpx.H(h.handleSaveFAQ))
 	r.Delete("/content/faq/{id}", httpx.H(h.handleDeleteFAQ))
 	r.Get("/content/legal", httpx.H(h.handleLegalList))
-	r.Post("/content/legal", httpx.H(h.handlePublishLegal))
+	r.With(h.may("content", "approve")).Post("/content/legal", httpx.H(h.handlePublishLegal))
 	r.Get("/content/word-lists/{kind}", httpx.H(h.handleWordListGet))
-	r.Post("/content/word-lists/{kind}", httpx.H(h.handleWordList))
+	r.With(h.may("content", "edit")).Post("/content/word-lists/{kind}", httpx.H(h.handleWordList))
 	r.Get("/content/reason-codes", httpx.H(h.handleReasonCodesGet))
 	r.Post("/content/reason-codes", httpx.H(h.handleReasonCodes))
 	r.Get("/content/ticket-categories", httpx.H(h.handleTicketCategoriesGet))
-	r.Post("/content/ticket-categories", httpx.H(h.handleTicketCategories))
+	r.With(h.may("content", "edit")).Post("/content/ticket-categories", httpx.H(h.handleTicketCategories))
 	r.Get("/content/localities", httpx.H(h.handleLocalities))
-	r.Post("/content/localities", httpx.H(h.handleSaveLocality))
+	r.With(h.may("content", "create", "edit")).Post("/content/localities", httpx.H(h.handleSaveLocality))
 	r.Get("/content/place-requests", httpx.H(h.handlePlaceRequests))
-	r.Post("/content/place-requests/{id}", httpx.H(h.handleDecidePlaceRequest))
+	r.With(h.may("content", "edit")).Post("/content/place-requests/{id}", httpx.H(h.handleDecidePlaceRequest))
 }
 
 // ---------------------------------------------------------------- auth
@@ -565,6 +595,14 @@ func (h *Handlers) handleSanction(w http.ResponseWriter, r *http.Request) error 
 	if err := httpx.Decode(r, &in, 0); err != nil {
 		return err
 	}
+	action := "edit"
+	totp := "-"
+	if in.Sanction == "ban" {
+		action, totp = "delete", in.TOTP
+	}
+	if _, err := h.require(r.Context(), "users", action); err != nil {
+		return err
+	}
 	in.Reason = text.Clean(in.Reason)
 	if in.Reason == "" || text.Len(in.Reason) > 500 {
 		return apperr.Field("reason", "A reason is required.")
@@ -572,11 +610,6 @@ func (h *Handlers) handleSanction(w http.ResponseWriter, r *http.Request) error 
 	id := chi.URLParam(r, "id")
 	if !ids.Valid(id) {
 		return apperr.New(apperr.NotFound)
-	}
-	action := "edit"
-	totp := "-"
-	if in.Sanction == "ban" {
-		action, totp = "delete", in.TOTP
 	}
 	err := h.write(r.Context(), "users", action, totp, func(tx pgx.Tx, st *Staff) error {
 		ctx := r.Context()
@@ -713,12 +746,27 @@ func (h *Handlers) handleApproveRefund(w http.ResponseWriter, r *http.Request) e
 		return err
 	}
 	id := chi.URLParam(r, "id")
+	var staffID string
 	err := h.write(r.Context(), "refunds", "approve", in.TOTP, func(tx pgx.Tx, st *Staff) error {
+		staffID = st.ID
 		if err := h.billing.ApproveRefund(r.Context(), tx, st.ID, id); err != nil {
 			return err
 		}
 		return Audit(r.Context(), tx, h.d.Now(), st.ID, "refund.approve", "refund:"+id, "", nil, nil)
 	})
+	// The gateway did not make the refund. Everything above is rolled back
+	// and the refund stays due, so the attempt is written to the audit log
+	// on its own: who tried and when is on record, and Finance tries again.
+	var notMade *billing.RefundNotMade
+	if errors.As(err, &notMade) {
+		ctx := context.WithoutCancel(r.Context())
+		if e := db.Tx(ctx, h.d.Pool, func(tx pgx.Tx) error {
+			return Audit(ctx, tx, h.d.Now(), staffID, "refund.approveFailed", "refund:"+id,
+				"The payment gateway did not make the refund. It stays due.", nil, nil)
+		}); e != nil {
+			slog.ErrorContext(ctx, "failed refund approval not written to the audit log", "refund", id, "err", e)
+		}
+	}
 	if err != nil {
 		return err
 	}
@@ -1191,6 +1239,9 @@ func (h *Handlers) handleSaveFAQ(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(r, &in, 0); err != nil {
 		return err
 	}
+	if _, err := h.require(r.Context(), "content", createOrEdit(in.ID)); err != nil {
+		return err
+	}
 	in.Category, in.Question, in.Answer = text.Clean(in.Category), text.Clean(in.Question), text.Clean(in.Answer)
 	if in.Category == "" || in.Question == "" || in.Answer == "" || text.Len(in.Question) > 300 || text.Len(in.Answer) > 5000 || text.Len(in.Category) > 60 {
 		return apperr.Field("question", "Category, question and answer are required.")
@@ -1352,6 +1403,9 @@ func (h *Handlers) handleSaveLocality(w http.ResponseWriter, r *http.Request) er
 		} `json:"aliases"`
 	}
 	if err := httpx.Decode(r, &in, 0); err != nil {
+		return err
+	}
+	if _, err := h.require(r.Context(), "content", createOrEdit(in.ID)); err != nil {
 		return err
 	}
 	in.Name, in.City, in.State = text.CollapseSpaces(text.Clean(in.Name)), text.CollapseSpaces(text.Clean(in.City)), text.CollapseSpaces(text.Clean(in.State))

@@ -302,11 +302,12 @@ func renderAPIReference(routes []*docRoute) []byte {
 	w("- **signed-in user**: 401 without a user's token. What the user may do there (a plan, a")
 	w("  verified number, the owner of the listing) is decided by the route.")
 	w("- **staff with the permission**: 401 without a staff session; a staff member who lacks the")
-	w("  route's permission is answered 403 before anything else. Super Admins have every")
-	w("  permission.")
-	w("- **staff**: 401 without a staff session. The route is either for every staff member (their")
-	w("  own account, signing out) or checks the permission after it has read the request, because")
-	w("  the permission depends on what is asked (creating or editing, the kind of sanction).")
+	w("  route's permission is answered 403 before the request is validated. Where the permission")
+	w("  depends on what is asked (creating or editing an entry, suspending or banning a user), a")
+	w("  staff member with none of them is refused before the request is read, and the exact one")
+	w("  is checked as soon as the request is parsed. Super Admins have every permission.")
+	w("- **staff**: 401 without a staff session. The route is for every staff member: their own")
+	w("  account and signing out.")
 	sections := []struct{ title, prefix string }{
 		{"Service", ""},
 		{"App API (`/v1`)", "/v1"},

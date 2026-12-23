@@ -491,6 +491,24 @@ func (s *Service) Refunds(ctx context.Context) ([]Refund, error) {
 	return out, rows.Err()
 }
 
+// RefundNotMade is ApproveRefund's error when the gateway did not make the
+// refund. Nothing was changed: the refund stays due, in the Finance queue,
+// and approving it again is safe because the gateway is given the same
+// reference. The caller rolls its transaction back, so a record of the
+// attempt has to be written after that (the staff API writes an audit line).
+type RefundNotMade struct{ err error }
+
+func (e *RefundNotMade) Error() string { return e.err.Error() }
+func (e *RefundNotMade) Unwrap() error { return e.err }
+
+// refundNotMade counts and logs a refund the gateway did not make and gives
+// the error to return.
+func (s *Service) refundNotMade(ctx context.Context, refundID, gateway string, err error) error {
+	s.Counts.Refunds.Inc("failed")
+	slog.WarnContext(ctx, "refund not made at the gateway", "refund", refundID, "gateway", gateway, "err", err)
+	return &RefundNotMade{err: providerError(err)}
+}
+
 // ApproveRefund pays a due refund through the provider, issues the credit
 // note, ends the plan and records it in the ledger (J10).
 func (s *Service) ApproveRefund(ctx context.Context, tx pgx.Tx, staffID, refundID string) error {
@@ -532,11 +550,7 @@ func (s *Service) ApproveRefund(ctx context.Context, tx pgx.Tx, staffID, refundI
 			PaymentID: paymentID, AmountPaise: amount,
 			Reference: refundRef("rf", refundID)})
 		if err != nil {
-			if _, e := tx.Exec(ctx, `UPDATE billing.refunds SET status = 'failed', updated_at = $2 WHERE id = $1`, refundID, now); e != nil {
-				return e
-			}
-			s.Counts.Refunds.Inc("failed")
-			return providerError(err)
+			return s.refundNotMade(ctx, refundID, provider, err)
 		}
 		newStatus, providerRef = "paid", ref
 	}
@@ -596,8 +610,7 @@ func (s *Service) approveDuplicateRefund(ctx context.Context, tx pgx.Tx, staffID
 		ref, err := gw.Refund(ctx, payments.RefundRequest{OrderRef: deref(o.providerOrderID), SubscriptionRef: o.subscription(),
 			PaymentID: paymentID, AmountPaise: amount, Reference: refundRef("dup", o.ID, paymentID)})
 		if err != nil {
-			s.Counts.Refunds.Inc("failed")
-			return providerError(err)
+			return s.refundNotMade(ctx, refundID, provider, err)
 		}
 		newStatus, providerRef = "paid", ref
 	}
