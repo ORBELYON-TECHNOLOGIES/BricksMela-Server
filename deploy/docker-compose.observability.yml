@@ -9,11 +9,30 @@
 # reached only through Cloudflare Access (ports bound to 127.0.0.1).
 # Image tags are pinned; Renovate proposes updates and CI pins digests.
 services:
+  # Jaeger runs as user 10001 and a new volume belongs to root, so Jaeger
+  # could not create its storage folders. This step runs once before Jaeger
+  # starts, hands the volume's top folder to that user, and exits. It keeps
+  # one privilege (changing an owner), has no network, and changes nothing
+  # when the volume is already Jaeger's.
+  jaeger-volume:
+    image: &jaeger_image jaegertracing/jaeger:2.4.0
+    user: "0:0"
+    entrypoint: ["/bin/sh", "-c", "chown 10001:10001 /badger"]
+    cap_drop: [ALL]
+    cap_add: [CHOWN]
+    network_mode: none
+    restart: "no"
+    mem_limit: 64m
+    cpus: 0.25
+    volumes: ["jaegerdata:/badger"]
+
   jaeger:
-    image: jaegertracing/jaeger:2.4.0
+    image: *jaeger_image
     mem_limit: 1g
     cpus: 1.0
     restart: unless-stopped
+    depends_on:
+      jaeger-volume: { condition: service_completed_successfully }
     command: ["--config", "/etc/jaeger/jaeger.yaml"]
     volumes:
       - ./observability/jaeger.yaml:/etc/jaeger/jaeger.yaml:ro
