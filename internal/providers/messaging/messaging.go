@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"net/textproto"
 	"net/url"
+	"strings"
 	"time"
 
 	"golang.org/x/oauth2"
@@ -109,22 +110,33 @@ func postJSON(ctx context.Context, client *http.Client, u string, headers map[st
 
 // ZeptoMail
 
-// ZeptoMail sends transactional email through the ZeptoMail API (India DC).
+// ZeptoMail sends transactional email through Zoho's email API (ZeptoMail,
+// which its console now calls Zoho CPaaS), India data centre.
 type ZeptoMail struct {
 	Token    string
 	From     string
 	FromName string
-	Endpoint string // default https://api.zeptomail.in/v1.1/email
+	Endpoint string // default ZeptoMailEndpoint
 	Client   *http.Client
 }
 
+// ZeptoMailEndpoint is the send address the console of an India account
+// shows (Agents, SMTP/API, Host). BM_MAIL_API_URL replaces it.
+const ZeptoMailEndpoint = "https://cpaas.zoho.in/v1.1/email"
+
+// zeptoMailScheme is the authorization scheme of the ZeptoMail API.
+const zeptoMailScheme = "Zoho-enczapikey"
+
 func (z *ZeptoMail) Send(ctx context.Context, m Email) error {
-	if z.Token == "" || z.From == "" {
+	// The ZeptoMail console shows the token with its scheme in front
+	// ("Zoho-enczapikey <token>") and copies both: either form is accepted.
+	token := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(z.Token), zeptoMailScheme))
+	if token == "" || z.From == "" {
 		return ErrNotConfigured
 	}
 	endpoint := z.Endpoint
 	if endpoint == "" {
-		endpoint = "https://api.zeptomail.in/v1.1/email"
+		endpoint = ZeptoMailEndpoint
 	}
 	client := z.Client
 	if client == nil {
@@ -144,18 +156,76 @@ func (z *ZeptoMail) Send(ctx context.Context, m Email) error {
 		}
 		body["attachments"] = files
 	}
-	status, _, err := postJSON(ctx, client, endpoint, map[string]string{"Authorization": "Zoho-enczapikey " + z.Token}, body)
+	status, answer, err := postJSON(ctx, client, endpoint, map[string]string{"Authorization": zeptoMailScheme + " " + token}, body)
 	if err != nil {
 		return fmt.Errorf("zeptomail: %w", err)
 	}
-	switch {
-	case status >= 200 && status < 300:
+	if status >= 200 && status < 300 {
 		return nil
-	case status == http.StatusBadRequest || status == http.StatusUnprocessableEntity:
+	}
+	codes, recipient := zeptoMailRefusal(answer)
+	if recipient && (status == http.StatusBadRequest || status == http.StatusUnprocessableEntity) {
 		return ErrInvalidRecipient
-	default:
+	}
+	if codes == "" {
 		return fmt.Errorf("zeptomail: status %d", status)
 	}
+	return fmt.Errorf("zeptomail: status %d (%s)", status, codes)
+}
+
+// zeptoMailRefusal reads a refusal: its error codes with the field each one
+// names, and whether the field is the recipient. Only a refusal of the
+// recipient means the address is bad. The same status also answers a wrong
+// token, a sender that is not allowed and a malformed request, and treating
+// those as a bad address would mark every user's email unreachable. The
+// messages and values of the answer are left out: they can quote the address.
+func zeptoMailRefusal(answer []byte) (codes string, recipient bool) {
+	var refusal struct {
+		Error struct {
+			Code    string `json:"code"`
+			Details []struct {
+				Code   string `json:"code"`
+				Target string `json:"target"`
+			} `json:"details"`
+		} `json:"error"`
+	}
+	if json.Unmarshal(answer, &refusal) != nil {
+		return "", false
+	}
+	parts := []string{}
+	if code := providerCode(refusal.Error.Code); code != "" {
+		parts = append(parts, code)
+	}
+	for _, d := range refusal.Error.Details {
+		target := strings.ToLower(strings.TrimSpace(d.Target))
+		if target == "to" || strings.HasPrefix(target, "to.") || strings.HasPrefix(target, "to[") {
+			recipient = true
+		}
+		part := providerCode(d.Code)
+		if field := providerCode(target); field != "" {
+			part = strings.TrimSpace(part + " on " + field)
+		}
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return strings.Join(parts, ", "), recipient
+}
+
+// providerCode keeps a provider's short code or field name for an error
+// message and drops anything else, so nothing personal reaches a log.
+func providerCode(v string) string {
+	v = strings.TrimSpace(v)
+	if v == "" || len(v) > 40 {
+		return ""
+	}
+	for _, r := range v {
+		ok := r == '_' || r == '.' || r == '[' || r == ']' || (r >= '0' && r <= '9') || (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z')
+		if !ok {
+			return ""
+		}
+	}
+	return v
 }
 
 // WhatsApp

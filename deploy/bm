@@ -43,6 +43,7 @@ First setup, in this order
   bm secrets export         the encrypted copy to keep off the server
   bm admin create <email> "<full name>"    a Super Admin account
   bm pincodes <file.csv>    loads the India Post PIN code directory
+  bm mail test <address>    sends one test email with the stored token and sender
 
 The steps of a release, one at a time
   bm update                 fetch the latest code from GitHub
@@ -259,6 +260,17 @@ case "$task" in
     step "Loading the PIN code directory"
     compose run --rm --volume "$file:/data/pincodes.csv:ro" --entrypoint /app/migrate migrate \
       import-pincodes -file /data/pincodes.csv
+    ;;
+  mail)
+    require_docker mail "$@"
+    [[ "${1:-}" == test && $# -eq 2 ]] || die "usage: bm mail test <address>   (sends one test email to that address)"
+    [[ -s "$SECRETS_DIR/zeptomail_token" ]] || die "the mail token is not stored yet: bm secret zeptomail_token"
+    step "Sending a test email to $2"
+    # Its own small service (docker-compose.yml, mail-test): the mail token
+    # is the one secret it is given, and it needs no database and no other
+    # service, so it works before the first release.
+    compose run --rm mail-test -to "$2" \
+      || die "the email was not sent: the line above says what the provider answered (deploy/OPERATIONS.md, section 7)"
     ;;
   admin)
     require_docker admin "$@"

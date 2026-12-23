@@ -160,3 +160,42 @@ func TestDatabaseURLNeedsNothingElse(t *testing.T) {
 		t.Fatalf("no URL at all: %v", err)
 	}
 }
+
+// The email settings load on their own, before the other providers exist.
+func TestMailNeedsNothingElse(t *testing.T) {
+	t.Setenv("BM_ENV", "production")
+	f := filepath.Join(t.TempDir(), "zeptomail_token")
+	if err := os.WriteFile(f, []byte("tok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BM_ZEPTOMAIL_TOKEN_FILE", f)
+	t.Setenv("BM_MAIL_FROM", "no-reply@bricksmela.com")
+	if _, err := Load(); err == nil {
+		t.Fatal("Load accepted a production configuration with one provider")
+	}
+	m, err := Mail()
+	if err != nil || m.Token != "tok" || m.From != "no-reply@bricksmela.com" || m.FromName != "BricksMela" || m.APIURL != "" {
+		t.Fatalf("mail settings %+v, %v", m, err)
+	}
+	t.Setenv("BM_MAIL_API_URL", "http://cpaas.zoho.in/v1.1/email")
+	if _, err := Mail(); err == nil || !strings.Contains(err.Error(), "BM_MAIL_API_URL must be an https address") {
+		t.Fatalf("a plain http address: %v", err)
+	}
+	t.Setenv("BM_MAIL_API_URL", "https://cpaas.zoho.com/v1.1/email")
+	if m, err := Mail(); err != nil || m.APIURL != "https://cpaas.zoho.com/v1.1/email" {
+		t.Fatalf("another host: %+v, %v", m, err)
+	}
+	t.Setenv("BM_MAIL_FROM", "")
+	if _, err := Mail(); err == nil || !strings.Contains(err.Error(), "BM_MAIL_FROM is required") {
+		t.Fatalf("no sender: %v", err)
+	}
+	t.Setenv("BM_MAIL_FROM", "no-reply@bricksmela.com")
+	t.Setenv("BM_ZEPTOMAIL_TOKEN_FILE", filepath.Join(t.TempDir(), "not-mounted"))
+	if _, err := Mail(); err == nil || !strings.Contains(err.Error(), "BM_ZEPTOMAIL_TOKEN_FILE cannot be read") {
+		t.Fatalf("a missing file: %v", err)
+	}
+	t.Setenv("BM_ZEPTOMAIL_TOKEN_FILE", "")
+	if _, err := Mail(); err == nil || !strings.Contains(err.Error(), "BM_ZEPTOMAIL_TOKEN is required") {
+		t.Fatalf("no token: %v", err)
+	}
+}

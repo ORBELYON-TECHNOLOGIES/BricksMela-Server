@@ -133,7 +133,7 @@ func Deps(ctx context.Context, cfg *config.Config, pool *pgxpool.Pool, store *kv
 		LocalLimits: ratelimit.NewLocal(time.Minute, now),
 		Objects:     objectstore.NewR2(cfg.R2AccountID, cfg.R2Endpoint, cfg.R2AccessKey, cfg.R2SecretKey),
 		Mail: &messaging.ZeptoMail{Token: cfg.ZeptoMailToken, From: cfg.MailFrom, FromName: cfg.MailFromName,
-			Client: br.Client("zeptomail", ProviderTimeout)},
+			Endpoint: cfg.MailAPIURL, Client: br.Client("zeptomail", ProviderTimeout)},
 		WhatsApp: wa,
 		SMS:      sms,
 		// Notification templates are named per type in the settings.

@@ -23,6 +23,7 @@ import (
 	"bricksmela/backend/internal/platform/db"
 	"bricksmela/backend/internal/platform/kv"
 	"bricksmela/backend/internal/platform/text"
+	"bricksmela/backend/internal/providers/messaging"
 )
 
 // CreateSuperAdmin creates one of the two Super Admin accounts (section 3.4)
@@ -52,6 +53,32 @@ func CreateSuperAdmin(ctx context.Context, cfg *config.Config, pool *pgxpool.Poo
 	fmt.Fprintf(out, "Authenticator key:  %s\n", secret)
 	fmt.Fprintf(out, "otpauth://totp/BricksMela:%s?secret=%s&issuer=BricksMela\n", strings.TrimSpace(email), secret)
 	fmt.Fprintln(out, "Shown once. Add the key to an authenticator app now and keep both values sealed offline.")
+	return nil
+}
+
+// SendTestEmail sends one email through the mail provider with the stored
+// token and sender, the way the API sends a sign-in code, so the provider's
+// account, host, token and sender are proved before the first release. It
+// prints where the email went and never the token.
+func SendTestEmail(ctx context.Context, m config.MailSettings, to string, out io.Writer) error {
+	address, ok := text.Email(to)
+	if !ok {
+		return fmt.Errorf("%q is not an email address", to)
+	}
+	mail := &messaging.ZeptoMail{Token: m.Token, From: m.From, FromName: m.FromName, Endpoint: m.APIURL}
+	body := "This is a test email from the BricksMela server.\n\nIt was sent with the token and the sender address stored on the server. Nothing needs to be done."
+	err := mail.Send(ctx, messaging.Email{To: address, Subject: "BricksMela test email", Text: body,
+		HTML: "<p>" + strings.ReplaceAll(body, "\n\n", "</p><p>") + "</p>"})
+	switch {
+	case errors.Is(err, messaging.ErrNotConfigured):
+		return errors.New("the token or the sender address is empty")
+	case errors.Is(err, messaging.ErrInvalidRecipient):
+		return fmt.Errorf("the provider refused the address %s", address)
+	case err != nil:
+		return err
+	}
+	fmt.Fprintf(out, "The provider accepted the email: from %s to %s.\n", m.From, address)
+	fmt.Fprintln(out, "Look for it in the inbox, and in the spam folder if it is not there within a minute.")
 	return nil
 }
 

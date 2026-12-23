@@ -63,18 +63,58 @@ func TestZeptoMail(t *testing.T) {
 	if err := z.Send(ctx, Email{To: "tina@example.com", ToName: "Tina", Subject: "Hi", HTML: "<p>x</p>", Text: "x"}); err != nil {
 		t.Fatal(err)
 	}
-	if f.req.URL.String() != "https://api.zeptomail.in/v1.1/email" || f.req.Header.Get("Authorization") != "Zoho-enczapikey tok" {
+	if f.req.URL.String() != "https://cpaas.zoho.in/v1.1/email" || f.req.Header.Get("Authorization") != "Zoho-enczapikey tok" {
 		t.Fatalf("request: %s %v", f.req.URL, f.req.Header)
 	}
 	if !bytes.Contains(f.sent, []byte(`"address":"tina@example.com"`)) || f.json(t)["subject"] != "Hi" {
 		t.Fatalf("body: %s", f.sent)
 	}
-	for status, want := range map[int]error{400: ErrInvalidRecipient, 422: ErrInvalidRecipient} {
-		f.status = status
-		if err := z.Send(ctx, Email{To: "x"}); !errors.Is(err, want) {
-			t.Errorf("status %d: %v", status, err)
+	// The token as the console copies it, scheme included, sends the same header.
+	for _, stored := range []string{"Zoho-enczapikey tok", " Zoho-enczapikey  tok\n"} {
+		z.Token = stored
+		if err := z.Send(ctx, Email{To: "tina@example.com"}); err != nil {
+			t.Fatal(err)
+		}
+		if got := f.req.Header.Get("Authorization"); got != "Zoho-enczapikey tok" {
+			t.Fatalf("token stored as %q sent %q", stored, got)
 		}
 	}
+	z.Token = "Zoho-enczapikey"
+	if err := z.Send(ctx, Email{To: "a@b.com"}); !errors.Is(err, ErrNotConfigured) {
+		t.Fatalf("scheme without a token: %v", err)
+	}
+	z.Token = "tok"
+	// Only a refusal that names the recipient means a bad address.
+	f.body = `{"error":{"code":"TM_4001","details":[{"code":"SM_113","message":"Mandatory Field \"to\" has Invalid Value.","target":"to","target_value":"x"}],"message":"Invalid email"}}`
+	for _, status := range []int{400, 422} {
+		f.status = status
+		if err := z.Send(ctx, Email{To: "x"}); !errors.Is(err, ErrInvalidRecipient) {
+			t.Errorf("status %d, recipient refused: %v", status, err)
+		}
+	}
+	// A wrong token, a sender that is not allowed and an answer that cannot
+	// be read are faults of the setup: the address is not blamed, and the
+	// error names the codes without quoting the answer's text.
+	for _, body := range []string{
+		`{"error":{"code":"TM_4001","details":[{"code":"SM_133","message":"Not a valid Sender Domain tina@example.com","target":"from"}],"message":"Access Denied"}}`,
+		`{"error":{"code":"SERR_157","message":"API key is invalid."}}`,
+		`<html>Bad Request</html>`,
+		``,
+	} {
+		f.status, f.body = 400, body
+		err := z.Send(ctx, Email{To: "tina@example.com"})
+		if err == nil || errors.Is(err, ErrInvalidRecipient) {
+			t.Fatalf("answer %q: %v", body, err)
+		}
+		if strings.Contains(err.Error(), "tina") || strings.Contains(err.Error(), "invalid.") {
+			t.Fatalf("answer %q: the error quotes the answer: %v", body, err)
+		}
+	}
+	f.body = `{"error":{"code":"TM_4001","details":[{"code":"SM_133","target":"from"}]}}`
+	if err := z.Send(ctx, Email{To: "x"}); err == nil || !strings.Contains(err.Error(), "status 400 (TM_4001, SM_133 on from)") {
+		t.Fatalf("codes in the error: %v", err)
+	}
+	f.body = ""
 	f.status = 500
 	if err := z.Send(ctx, Email{To: "x"}); err == nil || errors.Is(err, ErrInvalidRecipient) {
 		t.Fatalf("server error: %v", err)
@@ -248,7 +288,7 @@ func TestTurnstile(t *testing.T) {
 func TestMailBehindABreaker(t *testing.T) {
 	ctx := context.Background()
 	now := time.Date(2026, 12, 21, 10, 0, 0, 0, time.UTC)
-	f := &fake{status: 400}
+	f := &fake{status: 400, body: `{"error":{"code":"TM_4001","details":[{"code":"SM_113","target":"to"}]}}`}
 	b := breaker.New("zeptomail", 3, 30*time.Second, func() time.Time { return now })
 	z := &ZeptoMail{Token: "tok", From: "no-reply@bricksmela.com", Client: b.Client(5*time.Second, f)}
 	mail := Email{To: "tina@example.com", Subject: "Hi", Text: "x"}

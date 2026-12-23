@@ -71,8 +71,11 @@ type Config struct {
 	GoogleClientIDs []string // accepted ID token audiences (web client ID)
 
 	ZeptoMailToken string
-	MailFrom       string
-	MailFromName   string
+	// MailAPIURL is the provider's send address; empty means the one in
+	// the messaging package (the India host the console shows).
+	MailAPIURL   string
+	MailFrom     string
+	MailFromName string
 
 	WhatsAppPhoneNumberID string
 	WhatsAppToken         string
@@ -185,6 +188,7 @@ func Load() (*Config, error) {
 		GoogleClientIDs:       list("BM_GOOGLE_CLIENT_IDS"),
 
 		ZeptoMailToken: sec("BM_ZEPTOMAIL_TOKEN"),
+		MailAPIURL:     get("BM_MAIL_API_URL", ""),
 		MailFrom:       get("BM_MAIL_FROM", ""),
 		MailFromName:   get("BM_MAIL_FROM_NAME", "BricksMela"),
 
@@ -285,6 +289,36 @@ func DatabaseURL() (string, error) {
 	return url, nil
 }
 
+// MailSettings is what sending an email needs.
+type MailSettings struct {
+	Token    string
+	From     string
+	FromName string
+	APIURL   string
+}
+
+// Mail reads the email settings and nothing else, so the sender can be
+// tried ("bm mail test") before the other providers' accounts exist, where
+// Load refuses an incomplete production configuration.
+func Mail() (MailSettings, error) {
+	token, err := secret("BM_ZEPTOMAIL_TOKEN")
+	if err != nil {
+		return MailSettings{}, err
+	}
+	m := MailSettings{Token: token, From: get("BM_MAIL_FROM", ""), FromName: get("BM_MAIL_FROM_NAME", "BricksMela"),
+		APIURL: get("BM_MAIL_API_URL", "")}
+	if m.Token == "" {
+		return m, errors.New("BM_ZEPTOMAIL_TOKEN is required")
+	}
+	if m.From == "" {
+		return m, errors.New("BM_MAIL_FROM is required")
+	}
+	if m.APIURL != "" && !strings.HasPrefix(m.APIURL, "https://") {
+		return m, errors.New("BM_MAIL_API_URL must be an https address")
+	}
+	return m, nil
+}
+
 // productionChecks refuses insecure or incomplete production configuration
 // rather than discovering it from a failed user request.
 func (c *Config) productionChecks() []error {
@@ -316,6 +350,9 @@ func (c *Config) productionChecks() []error {
 	}
 	if len(c.GoogleServiceAccount) == 0 {
 		errs = append(errs, errors.New("BM_GOOGLE_SERVICE_ACCOUNT_JSON is required in production"))
+	}
+	if c.MailAPIURL != "" && !strings.HasPrefix(c.MailAPIURL, "https://") {
+		errs = append(errs, errors.New("BM_MAIL_API_URL must be an https address"))
 	}
 	if !strings.HasPrefix(c.PublicBaseURL, "https://") {
 		errs = append(errs, errors.New("BM_PUBLIC_BASE_URL must be https in production"))

@@ -27,13 +27,13 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: migrate up | down-to | create-super-admin | import-pincodes")
+		fmt.Fprintln(os.Stderr, "usage: migrate up | down-to | create-super-admin | import-pincodes | send-test-email")
 		os.Exit(2)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, os.Args[1], os.Args[2:]); err != nil {
-		slog.Error("migrate failed", "err", err)
+		slog.Error("command failed", "err", err)
 		os.Exit(1)
 	}
 }
@@ -42,6 +42,18 @@ func run(ctx context.Context, cmd string, args []string) error {
 	// Only creating a Super Admin needs the whole configuration (the keys
 	// that protect the account and Redis). The schema commands need the
 	// database alone, so they run before any provider account exists.
+	if cmd == "send-test-email" {
+		// No database: the email settings alone, so the sender can be tried
+		// before the other providers' accounts exist.
+		fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+		to := fs.String("to", "", "address the test email goes to")
+		_ = fs.Parse(args)
+		mail, err := config.Mail()
+		if err != nil {
+			return err
+		}
+		return app.SendTestEmail(ctx, mail, *to, os.Stdout)
+	}
 	var cfg *config.Config
 	var databaseURL string
 	var err error

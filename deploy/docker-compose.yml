@@ -107,6 +107,29 @@ services:
       r2_secret_key, cashfree_secret_key, razorpay_key_secret, razorpay_webhook_secret, google_service_account,
       turnstile_secret, msg91_authkey, setu_client_secret, support_email_secret]
 
+  # "bm mail test": sends one email with the stored token and sender. It is
+  # given the mail token and no other secret, so it runs before the other
+  # providers' secrets exist (the operator service above mounts them all).
+  # It reads the email settings alone and needs no other service.
+  mail-test:
+    image: bricksmela-backend:${BM_VERSION:?set BM_VERSION}
+    profiles: ["operator"]
+    entrypoint: ["/app/migrate", "send-test-email"]
+    restart: "no"
+    env_file: ./bricksmela.env
+    environment:
+      GOMEMLIMIT: 200MiB
+    mem_limit: 256m
+    memswap_limit: 256m
+    cpus: 0.5
+    # To the terminal only: the line names the address it was sent to.
+    logging: { driver: none }
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    networks: [private]
+    secrets: [zeptomail_token]
+
   api1:
     <<: *backend
     depends_on:

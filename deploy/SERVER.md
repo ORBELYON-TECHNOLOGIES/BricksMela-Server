@@ -78,6 +78,7 @@ own explanation at the top; `deploy/bm` only names them.
 | `bm firewall <task>` | Lets only Cloudflare reach port 443 | `firewall-cloudflare.sh` |
 | `bm restore-drill --drill-server` | Restore test on a separate drill server; never on this one | `restore-drill.sh` |
 | `bm admin create`, `bm pincodes` | A Super Admin account; the PIN code directory | `bm` |
+| `bm mail test <address>` | Sends one test email with the stored token and sender | `bm` |
 | `bm verify` | Security report: SSH rules, firewall, fail2ban, updates, open ports | `bm-verify.sh` |
 
 Three things every task follows:

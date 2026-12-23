@@ -330,6 +330,17 @@ Their recovery codes are sealed with the emergency Super Admin credentials.
 
 Check this list at every staff change.
 
+Zoho email (ZeptoMail, which its console calls Zoho CPaaS): the token is the
+API key of the agent the domain belongs to (Agents, the agent, SMTP/API).
+`bm secret zeptomail_token` stores it, with or without the word
+`Zoho-enczapikey` the console puts in front. The server sends to
+`cpaas.zoho.in`, the host that page shows for an account in the India data
+centre; `BM_MAIL_API_URL` replaces it when the page shows another host.
+`bm mail test <address>` sends one email with what is stored and works
+before the first release. When it fails it prints the provider's status and
+error codes: 401 or `SERR_157` is a wrong token or a token of another agent,
+a code on `from` is a sender address the agent may not use.
+
 Razorpay, when it is switched on: set the account to capture payments
 automatically (Account and Settings, Payment capture). The server counts a
 payment only when Razorpay reports it captured. With manual capture every
