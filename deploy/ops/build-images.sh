@@ -29,7 +29,11 @@ cd "$REPO_DIR"
 docker build --build-arg "BM_VERSION=$version" --label "org.opencontainers.image.revision=$commit" \
   --tag "bricksmela-backend:$version" .
 docker build --label "org.opencontainers.image.revision=$commit" --tag "bricksmela-safety:$version" safety
-docker build --tag "$POSTGRES_IMAGE" deploy/postgres
+# The database image keeps one tag across versions. Docker's build record
+# (provenance) is new on every build and would give an unchanged image a new
+# ID, and Compose restarts a service whose image ID changed: without it the
+# database restarts only when deploy/postgres itself changed.
+docker build --provenance=false --tag "$POSTGRES_IMAGE" deploy/postgres
 
 step "Built"
 docker image ls --filter 'reference=bricksmela-*'

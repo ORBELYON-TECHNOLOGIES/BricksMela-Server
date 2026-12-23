@@ -10,8 +10,8 @@
 #   bm backup info        what backups exist
 #   bm backup schedule    installs the timers below; shows them when installed
 #
-# Between backups PostgreSQL itself sends every change (WAL) to bucket 1, at
-# least once a minute, so a restore loses under five minutes.
+# Between backups PostgreSQL itself sends every change (WAL) to both buckets,
+# at least once a minute, so a restore loses under five minutes.
 #
 # Schedule, India time (systemd timers; a run missed while the server was off
 # is made up at the next start):
@@ -121,6 +121,36 @@ EOF
 
 # ---- run -------------------------------------------------------------------
 
+# pgBackRest prints a line when a stage ends and nothing in between, so on a
+# terminal a line every 15 seconds shows that the backup is still working.
+# The backup runs inside the PostgreSQL container: Ctrl-C ends this view of
+# it, not the backup, and says so.
+ticker=''
+stop_ticker() {
+  [[ -n "$ticker" ]] || return 0
+  kill "$ticker" 2>/dev/null || true
+  wait "$ticker" 2>/dev/null || true
+  ticker=''
+}
+view_closed() {
+  stop_ticker
+  printf '\n    This view is closed. The backup carries on inside the container.\n'
+  printf '    See whether it finished:  bm backup info\n'
+  exit 130
+}
+watched() {
+  local status=0 started=$SECONDS
+  if [[ -t 1 ]]; then
+    ( while sleep 15; do printf '    ... still working, %d s so far\n' "$((SECONDS - started))"; done ) &
+    ticker=$!
+    trap view_closed INT
+  fi
+  "$@" || status=$?
+  stop_ticker
+  trap - INT
+  return "$status"
+}
+
 run() {
   require_docker "$@"
   service_running postgres || die "PostgreSQL is not running: bm up data"
@@ -132,9 +162,9 @@ run() {
       ok "PostgreSQL can reach both buckets and its WAL is being archived"
       echo "    Next:  bm backup full   then   bm backup schedule"
       ;;
-    full)    step "Full backup to bucket 1";         pgbackrest --repo=1 --type=full backup ;;
-    diff)    step "Differential backup to bucket 1"; pgbackrest --repo=1 --type=diff backup ;;
-    monthly) step "Full backup to bucket 2";         pgbackrest --repo=2 --type=full backup ;;
+    full)    step "Full backup to bucket 1";         watched pgbackrest --repo=1 --type=full backup ;;
+    diff)    step "Differential backup to bucket 1"; watched pgbackrest --repo=1 --type=diff backup ;;
+    monthly) step "Full backup to bucket 2";         watched pgbackrest --repo=2 --type=full backup ;;
     info)    pgbackrest info; return 0 ;;
   esac
   if [[ "$command" != init ]]; then
