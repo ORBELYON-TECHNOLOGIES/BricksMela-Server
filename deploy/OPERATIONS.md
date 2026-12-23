@@ -2,44 +2,45 @@
 
 This covers the operational requirements of the SRS: AVAIL-02, DR-01, OBS-01,
 SEC-03, SEC-14, SEC-16, SEC-18 and SEC-19. Commands run on the VPS as the
-`deploy` user, from `backend/deploy`.
+admin user `bricksmela`, from `/opt/bricksmela/server/deploy`; Docker commands
+and the scripts that call Docker need `sudo`. `SERVER.md` is the map of the
+server: who can log in, what was set up and where every file lives.
 
 ## 1. First setup
 
-1. Harden the server once: `sudo DEPLOY_KEY="ssh-ed25519 …" SSH_PORT=2222 ./ops/provision.sh`
-   (SEC-03). Log in again as `deploy` on the new port before closing the root session.
-2. Decrypt secrets (sops + age) into `deploy/secrets/`. Use one file per Docker
-   secret, plus `pgbackrest.env` and `alertmanager.yml`. Code-ready providers
-   (MSG91, Setu) get empty files until they are switched on.
-   - `cashfree_secret_key` is required: Cashfree takes payments.
-   - A secret file that is named and cannot be read stops the API and the
-     worker at start, with the name of the file in the log.
-   - Put the operator's password list at `deploy/password-denylist.txt` (one
-     password per line; an empty file is allowed). It is mounted read-only.
-3. Build the images: `bricksmela-backend`, `bricksmela-safety` (`backend/safety`)
-   and `bricksmela-postgres` (`deploy/postgres`). CI builds, scans and signs
-   them on `main`.
-4. Start the database and run the migrations, as the owner of the schema
-   (`secrets/db_owner_url`: `postgres://bricksmela:<db_password>@postgres:5432/bricksmela`):
-   `BM_VERSION=x.y.z docker compose up -d postgres redis`, then
-   `BM_VERSION=x.y.z docker compose run --rm migrate`.
-5. Give the two other database roles their logins, once. The API and the
-   worker connect as `bricksmela_app`, which migration 00020 creates without
-   a login: it reads and writes rows and owns nothing, so it cannot change
-   the schema, empty a table, or touch the ledger, the signed declarations,
-   the audit log or the migration history. The metrics exporter connects as
-   `bricksmela_monitor`, which reads statistics only.
-   ```
-   docker compose exec -it postgres psql -U bricksmela -d bricksmela
-   ALTER ROLE bricksmela_app LOGIN;
-   \password bricksmela_app
-   CREATE ROLE bricksmela_monitor LOGIN IN ROLE pg_monitor;
-   \password bricksmela_monitor
-   ```
-   Put the passwords in `secrets/db_url`
-   (`postgres://bricksmela_app:<password>@postgres:5432/bricksmela`) and
-   `secrets/db_monitor_url`
-   (`postgresql://bricksmela_monitor:<password>@postgres:5432/bricksmela?sslmode=disable`).
+Every step is one `bm` task (`SERVER.md`, section 3). `bm doctor` shows at any
+time what is ready and what is missing, with the command that fixes it.
+
+1. **Operating system**, once, as root, one phase at a time (SEC-03):
+   `./ops/provision.sh access`, then `ADMIN_KEY="ssh-ed25519 …" ./ops/provision.sh admin`.
+   Set the admin user's sudo password, log in as that user in a second session
+   and check `sudo whoami`. Only then run `./ops/provision.sh lock-root`,
+   `./ops/provision.sh tune` (reboot afterwards) and `./ops/provision.sh docker`.
+   Clone this repository to `/opt/bricksmela/server` with a read-only deploy
+   key, then `bash /opt/bricksmela/server/deploy/bm install`.
+2. **Secrets and settings.**
+   - `bm secrets` creates the secrets the server makes for itself.
+   - `bm env init` creates `bricksmela.env`; `bm env` shows it and
+     `bm env set NAME VALUE` fills a setting.
+   - `bm backup configure` asks for the R2 account ID, the two backup buckets
+     and an R2 token, and makes the two passphrases that encrypt the backups.
+   - Keep an encrypted copy of `deploy/secrets` off the server (sops + age).
+3. **Images:** `bm build x.y.z` builds `bricksmela-backend`,
+   `bricksmela-safety` and `bricksmela-postgres` from the checked-out source.
+   A version is built once; a fix gets the next number.
+4. **Database.**
+   - `bm up data` starts PostgreSQL and Redis.
+   - `bm backup init` creates the backup repository. PostgreSQL archives its
+     WAL from the first start, so do this straight away.
+   - `bm migrate` creates the tables, as the owner of the schema
+     (`secrets/db_owner_url`). It needs the database alone, no provider key.
+   - `bm db roles` gives the two restricted roles their logins and writes
+     `secrets/db_url` and `secrets/db_monitor_url`. The API and the worker
+     connect as `bricksmela_app`, which migration 00020 creates without a
+     login: it reads and writes rows and owns nothing, so it cannot change
+     the schema, empty a table, or touch the ledger, the signed declarations,
+     the audit log or the migration history. The metrics exporter connects as
+     `bricksmela_monitor`, which reads statistics only.
    - Migrations must always run as the same owner role: tables it adds later
      are opened to `bricksmela_app` automatically (default privileges), and
      tables added by another role are not.
@@ -49,41 +50,77 @@ SEC-03, SEC-14, SEC-16, SEC-18 and SEC-19. Commands run on the VPS as the
    - The job queue rebuilds its indexes every night as `bricksmela_app`
      (it is given MAINTAIN on `river_job` only). If a rebuild is ever cut
      short it leaves an index named `…_ccnew`; the queue then logs that it
-     cannot drop it. Drop it as the owner: `DROP INDEX CONCURRENTLY <name>;`.
-6. Start everything:
-   `BM_VERSION=x.y.z docker compose -f docker-compose.yml -f docker-compose.observability.yml up -d`.
-7. Create the backup stanza once:
-   `docker compose exec -u postgres postgres pgbackrest --stanza=bricksmela stanza-create`,
-   then run `./ops/backup.sh full`.
-8. Install the backup schedule with `crontab -e` (see the header of `ops/backup.sh`).
-9. Deploy the support email worker (`deploy/support-email-worker`, SUP-02).
-   Route support@ to it in Cloudflare Email Routing. Give it the same secret as
-   `BM_SUPPORT_EMAIL_SECRET`, and a verified fallback address.
-10. Put Grafana (127.0.0.1:3000) and Jaeger (127.0.0.1:16686) behind Cloudflare
+     cannot drop it. Drop it as the owner (`bm psql`):
+     `DROP INDEX CONCURRENTLY <name>;`.
+5. **Provider keys and certificates.** The owner stores each with
+   `bm secret <name>` (`bm secret` lists the names), and fills the matching
+   settings with `bm env set`.
+   - `cashfree_secret_key` is required: Cashfree takes payments.
+   - Code-ready providers (MSG91, Setu) keep their empty files until they are
+     switched on.
+   - The TLS files for Nginx are `origin.pem` and `origin.key` (the Cloudflare
+     origin certificate) and `cloudflare-origin-pull-ca.pem` (Authenticated
+     Origin Pulls).
+   - Put the operator's password list at `deploy/password-denylist.txt` (one
+     password per line; an empty file is allowed). It is mounted read-only.
+6. **Start:** `bm deploy x.y.z` runs the pre-flight check and starts the API,
+   the worker, the safety service and Nginx.
+7. **Firewall:** `bm firewall apply` lets only Cloudflare's network reach
+   port 443 and keeps its address list fresh. Test from outside: the server's
+   own address must not answer on 443; the site through Cloudflare must.
+8. **Monitoring:** store `secrets/alertmanager.yml` (start from
+   `observability/alertmanager.example.yml`), then `bm up monitoring`.
+   Grafana (127.0.0.1:3000) and Jaeger (127.0.0.1:16686) go behind Cloudflare
    Access through a Cloudflare Tunnel. They are never exposed directly.
+9. **Backups:** `bm backup full`, then `bm backup schedule` installs the
+   weekly, daily and monthly timers.
+10. **Data and accounts:** `bm pincodes <file.csv>` loads the India Post PIN
+    code directory; `bm admin create <email> "<full name>"` creates a Super
+    Admin and shows its temporary password and authenticator key once.
+11. Deploy the support email worker (`deploy/support-email-worker`, SUP-02).
+    Route support@ to it in Cloudflare Email Routing. Give it the same secret
+    as `BM_SUPPORT_EMAIL_SECRET`, and a verified fallback address.
 
 ## 2. Deploys without downtime (AVAIL-02)
 
-`BM_VERSION=x.y.z ./ops/deploy.sh`
+```
+bm update            # the latest code
+bm build x.y.z       # its images
+bm deploy x.y.z      # into service
+bm status            # check
+```
 
-1. Migrations run first, and they must stay backward compatible: add first,
+1. The pre-flight check runs first. If anything is missing, nothing is touched.
+2. Migrations run next, and they must stay backward compatible: add first,
    remove only in a later release.
    - `migrate up` runs without a statement time limit, so a long index build
      is not cut off. A statement waits at most 15 seconds for a lock and then
      fails, so a schema change never queues traffic behind it. Run the
      deploy again if that happens.
-2. Each API instance is replaced and checked on `/readyz` before the next one.
+3. Each API instance is replaced and checked on `/readyz` before the next one.
    Nginx keeps serving from the other, and is reloaded after each replacement
    so that it uses the new container's address.
-3. Then the worker and the safety service are replaced.
-4. A container gets 45 seconds to finish its requests or jobs before Docker
+   - If a new instance does not become ready within two minutes, the instances
+     already replaced are put back on the previous version, the deploy ends
+     with an error and the attempt is recorded as failed.
+4. Then the safety service and the worker are replaced.
+5. A container gets 45 seconds to finish its requests or jobs before Docker
    kills it (the API takes up to 20 seconds, the worker up to 30).
+6. Every container is started afresh, so a deploy of the version already in
+   service is how changed secrets and settings are picked up.
 
-To roll back, run `./ops/deploy.sh` again with the previous `BM_VERSION`.
+Only one deploy, migration or restart runs at a time; a second is refused.
+Every deploy is a line in `/var/lib/bricksmela/releases.log` (time, version,
+commit, result), which `bm status` reads.
+
+To roll back: `bm rollback` puts the previous version back in the same way.
 The schema is not rolled back by that: migrations are backward compatible, so
 the previous release runs on the newer schema. If a migration itself must be
-undone, run `docker compose run --rm migrate /app/migrate down-to -version N`
-with the newer image. This drops what the later migrations added.
+undone, run `bm migrate down-to N` with the newer version still in service.
+This drops what the later migrations added, and asks for the version twice.
+
+A change to `nginx.conf` is picked up by `bm restart nginx`, which interrupts
+traffic for a few seconds.
 
 ## 3. Backups and restore (DR-01: RPO under 5 minutes, RTO under 1 hour)
 
@@ -92,9 +129,15 @@ with the newer image. This drops what the later migrations added.
 - Full and differential backups: weekly full plus daily differentials in repo1
   (8 weekly fulls kept), and monthly fulls in repo2 (12 kept).
 - Both buckets use an R2 bucket lock.
+- `bm backup schedule` installs systemd timers (India time): full on Sunday
+  02:15, differential Monday to Saturday 02:15, monthly on the 1st at 03:45.
+  A run missed while the server was off is made up at the next start.
+  `bm backup info` lists the backups; `journalctl -u 'bricksmela-backup@*'`
+  shows each run.
 - The alert `WalArchiveStale` fires when WAL has not been archived for 5 minutes.
 - **Restore drill (every quarter, and before launch):**
-  1. On a fresh VPS, run `provision.sh` and decrypt the secrets.
+  1. On a fresh VPS, run the `provision.sh` phases and restore the copy of
+     `deploy/secrets`.
   2. Start only the `postgres` service with an empty volume.
   3. Run `docker compose exec -u postgres postgres pgbackrest --stanza=bricksmela --type=time "--target=YYYY-MM-DD HH:MM:SS+05:30" restore`.
      Without `--type`, it restores up to the latest WAL.
@@ -197,11 +240,13 @@ Check this list at every staff change.
 
 ## 8. Secrets
 
-- Secrets are only stored encrypted (sops + age). They are decrypted into
-  `deploy/secrets/` at deploy time and never committed.
-- Rotate them at least yearly, and after any staff change.
-- After rotating, run `./ops/deploy.sh` so that every container picks up the
-  new files.
+- Secrets live as files in `deploy/secrets/` on the server and are never
+  committed (`SERVER.md`, section 6). The copy kept off the server is
+  encrypted (sops + age).
+- Rotate them at least yearly, and after any staff change: `bm secret <name>`
+  for a provider key, `bm db roles --rotate` for the database logins.
+- After rotating, run `bm deploy` with the version in service so that every
+  container picks up the new files.
 
 ## 9. Responsible disclosure (SEC-19)
 

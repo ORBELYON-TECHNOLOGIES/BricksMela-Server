@@ -156,17 +156,18 @@ need an `Idempotency-Key`. It is written from the running server by
 (`BM_UPDATE_API_DOC=1 go test ./internal/app -run TestAPIReferenceIsCurrent`
 writes it again).
 
-Deploy (Stage A, one VPS): build the image, decrypt secrets into
-`deploy/secrets/`, then
+Deploy (Stage A, one VPS): everything on the server is one command, `bm`
+(`deploy/bm`; `bm help` lists the tasks).
 
 ```bash
-docker build --build-arg BM_VERSION=1.0.0 -t bricksmela-backend:1.0.0 .
-cd deploy && BM_VERSION=1.0.0 docker compose up -d
+bm update          # the latest code from GitHub
+bm build 1.0.1     # the images of that version
+bm deploy 1.0.1    # into service, without downtime
+bm status
 ```
 
-The first start has three more steps (migrations as the owner, then logins
-for the application's and the exporter's database roles): follow
-`deploy/OPERATIONS.md`, section 1, steps 4 to 6.
+The first setup of a server is in `deploy/OPERATIONS.md`, section 1;
+`deploy/SERVER.md` is the map of the server and of the commands.
 
 ## Before launch (needs the owner's accounts or decisions)
 

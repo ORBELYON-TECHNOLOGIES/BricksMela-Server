@@ -1,0 +1,4 @@
+# The scripts run on the Linux server: keep Unix line endings whatever the
+# system of the developer who checks them out.
+*.sh text eol=lf
+deploy/bm text eol=lf

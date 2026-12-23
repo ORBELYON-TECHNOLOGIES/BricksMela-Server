@@ -268,6 +268,21 @@ func Load() (*Config, error) {
 	return c, nil
 }
 
+// DatabaseURL reads the database URL and nothing else, for the commands that
+// touch only the schema and its reference data (migrate up, down-to and
+// import-pincodes). They can then prepare the database before the provider
+// accounts exist, where Load refuses an incomplete production configuration.
+func DatabaseURL() (string, error) {
+	url, err := secret("BM_DATABASE_URL")
+	if err != nil {
+		return "", err
+	}
+	if url == "" {
+		return "", errors.New("BM_DATABASE_URL is required")
+	}
+	return url, nil
+}
+
 // productionChecks refuses insecure or incomplete production configuration
 // rather than discovering it from a failed user request.
 func (c *Config) productionChecks() []error {

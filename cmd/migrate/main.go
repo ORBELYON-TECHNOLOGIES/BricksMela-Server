@@ -39,15 +39,25 @@ func main() {
 }
 
 func run(ctx context.Context, cmd string, args []string) error {
-	cfg, err := config.Load()
-	if err != nil {
+	// Only creating a Super Admin needs the whole configuration (the keys
+	// that protect the account and Redis). The schema commands need the
+	// database alone, so they run before any provider account exists.
+	var cfg *config.Config
+	var databaseURL string
+	var err error
+	if cmd == "create-super-admin" {
+		if cfg, err = config.Load(); err != nil {
+			return err
+		}
+		databaseURL = cfg.DatabaseURL
+	} else if databaseURL, err = config.DatabaseURL(); err != nil {
 		return err
 	}
 	var options []func(*pgxpool.Config)
 	if cmd == "up" || cmd == "down-to" {
 		options = append(options, db.ForMigrations)
 	}
-	pool, err := db.Open(ctx, cfg.DatabaseURL, 4, options...)
+	pool, err := db.Open(ctx, databaseURL, 4, options...)
 	if err != nil {
 		return err
 	}

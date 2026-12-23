@@ -134,3 +134,30 @@ func TestVersionComesFromTheBuildUnlessGiven(t *testing.T) {
 		t.Fatalf("BM_VERSION given: version %q, built as %q, %v", c.Version, BuildVersion(), err)
 	}
 }
+
+// The schema commands read the database URL alone: in production they work
+// with no provider configured, where Load refuses to start.
+func TestDatabaseURLNeedsNothingElse(t *testing.T) {
+	t.Setenv("BM_ENV", "production")
+	f := filepath.Join(t.TempDir(), "db_owner_url")
+	if err := os.WriteFile(f, []byte("postgres://owner@postgres/db\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BM_DATABASE_URL_FILE", f)
+	if _, err := Load(); err == nil {
+		t.Fatal("Load accepted a production configuration with no provider")
+	}
+	url, err := DatabaseURL()
+	if err != nil || url != "postgres://owner@postgres/db" {
+		t.Fatalf("database URL %q, %v", url, err)
+	}
+
+	t.Setenv("BM_DATABASE_URL_FILE", filepath.Join(t.TempDir(), "not-mounted"))
+	if _, err := DatabaseURL(); err == nil || !strings.Contains(err.Error(), "BM_DATABASE_URL_FILE cannot be read") {
+		t.Fatalf("a missing file: %v", err)
+	}
+	t.Setenv("BM_DATABASE_URL_FILE", "")
+	if _, err := DatabaseURL(); err == nil || !strings.Contains(err.Error(), "BM_DATABASE_URL is required") {
+		t.Fatalf("no URL at all: %v", err)
+	}
+}

@@ -12,10 +12,14 @@
 #     repository and a later real restore could follow the drill's history.
 #   * The worker. It would act on the restored queue and data: send real
 #     emails and WhatsApp messages, call the payment gateway, refund.
-#   ./ops/restore-drill.sh --drill-server                     # latest WAL
-#   ./ops/restore-drill.sh --drill-server "2026-12-01 10:30:00+05:30"
+# Run it with sudo, naming the version whose images are built on the drill
+# server (the Compose file needs one):
+#   sudo BM_VERSION=1.4.0 ./ops/restore-drill.sh --drill-server      # latest WAL
+#   sudo BM_VERSION=1.4.0 ./ops/restore-drill.sh --drill-server "2026-12-01 10:30:00+05:30"
 set -euo pipefail
 cd "$(dirname "$0")/.."
+: "${BM_VERSION:?set BM_VERSION to the version built on this drill server}"
+export BM_VERSION
 if [[ "${1:-}" != "--drill-server" ]]; then
   echo "restore-drill.sh replaces this server's database with the backup." >&2
   echo "Run it only on a drill server: ./ops/restore-drill.sh --drill-server [target time]" >&2

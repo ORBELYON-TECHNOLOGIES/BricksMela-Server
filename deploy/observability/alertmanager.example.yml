@@ -1,0 +1,33 @@
+# Where alerts are sent. This is an example: the real file holds a token or a
+# password, so it lives on the server only, as deploy/secrets/alertmanager.yml.
+#
+#   1. Copy this file to your computer and fill in one receiver below.
+#   2. On the server:  bm secret alertmanager.yml   (paste it, Enter, Ctrl-D)
+#   3. bm up monitoring   (or: bm restart alertmanager)
+#
+# The alerts themselves are in observability/alerts.yml.
+route:
+  receiver: owner
+  group_by: [alertname]
+  group_wait: 30s        # collects alerts that fire together into one message
+  group_interval: 5m
+  repeat_interval: 4h    # reminds while an alert is still firing
+
+receivers:
+  - name: owner
+    # Telegram: create a bot with @BotFather for the token; the chat ID is
+    # the number of the chat or group the bot was added to.
+    telegram_configs:
+      - bot_token: "REPLACE_WITH_THE_BOT_TOKEN"
+        chat_id: 0
+        send_resolved: true
+
+    # Email instead of (or beside) Telegram: remove the "#" and fill in the
+    # mail provider's SMTP details.
+    # email_configs:
+    #   - to: "alerts@example.com"
+    #     from: "alerts@example.com"
+    #     smarthost: "smtp.example.com:587"
+    #     auth_username: "alerts@example.com"
+    #     auth_password: "REPLACE_WITH_THE_SMTP_PASSWORD"
+    #     send_resolved: true

@@ -53,10 +53,34 @@ services:
   # Migrations run as the owner of the schema (db_owner_url). The API and
   # the worker connect with db_url as bricksmela_app, a role that can read
   # and write rows and owns nothing (migration 00020; OPERATIONS.md 1).
-  # Only this container is given the owner's URL.
+  # This container is given the owner's URL and nothing else: the schema
+  # commands read only the database URL, so the database can be prepared
+  # before any provider account exists.
   migrate:
-    <<: *backend
+    image: bricksmela-backend:${BM_VERSION:?set BM_VERSION}
     entrypoint: ["/app/migrate", "up"]
+    restart: "no"
+    environment:
+      GOMEMLIMIT: 800MiB
+      BM_DATABASE_URL_FILE: /run/secrets/db_owner_url
+    mem_limit: 1g
+    cpus: 1.0
+    logging: *logging
+    read_only: true
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    networks: [private]
+    secrets: [db_owner_url]
+    depends_on:
+      postgres: { condition: service_healthy }
+
+  # One-off operator commands that need the whole configuration: creating a
+  # Super Admin ("bm admin create"). Its profile keeps every "up" from
+  # starting it; it runs only when named.
+  operator:
+    <<: *backend
+    profiles: ["operator"]
+    entrypoint: ["/app/migrate"]
     restart: "no"
     environment:
       <<: *backend-env
@@ -171,7 +195,8 @@ volumes:
   pgdata:
   redisdata:
 
-# Encrypted at rest with sops + age; decrypted into these files at deploy.
+# One file per secret in deploy/secrets, on the server only ("bm secrets",
+# "bm secret <name>", "bm db roles"); an encrypted copy is kept off the server.
 secrets:
   db_password: { file: ./secrets/db_password }
   # db_url: the application's role, postgres://bricksmela_app:...; read by

@@ -1,0 +1,226 @@
+#!/usr/bin/env bash
+# bm: the one command for running BricksMela on a server.
+#
+# Every task is "bm <word>"; "bm help" lists them in the order they are used.
+# The work itself is in deploy/ops, one script per task, each with its own
+# explanation at the top. This file only names them, and holds the tasks
+# that are a single Docker Compose call.
+#
+# First use on a server:   bash /opt/bricksmela/server/deploy/bm install
+# After that, from any folder:   bm status
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+. "$(dirname "$SELF")/ops/lib.sh"
+
+usage() {
+  cat <<'EOF'
+bm: BricksMela server command
+
+Every day
+  bm status                 what is in service, and whether it is healthy
+  bm logs <service>         follow a service's log (Ctrl-C to stop)
+  bm update                 fetch the latest code from GitHub
+  bm build <version>        build the images of a version, for example 1.4.0
+  bm deploy <version>       put a built version into service, without downtime
+  bm rollback               go back to the version before
+  bm restart <service>      start one service afresh
+  bm doctor                 what is ready and what is missing (changes nothing)
+  bm verify                 security report of the server (changes nothing)
+
+First setup, in this order
+  bm install                makes "bm" available from any folder
+  bm secrets                creates the server's own secrets
+  bm env init               creates the settings file; "bm env" shows it,
+                            "bm env set NAME VALUE" fills a setting
+  bm backup configure       asks for the R2 details of the backup buckets
+  bm build <version>
+  bm up data                starts PostgreSQL and Redis
+  bm backup init            creates the backup repository
+  bm migrate                creates the database tables
+  bm db roles               logins for the restricted database roles
+  bm secret <name>          stores a provider key or certificate ("bm secret" lists them)
+  bm deploy <version>       starts the API, the worker and Nginx
+  bm firewall apply         lets only Cloudflare reach port 443
+  bm up monitoring          starts metrics, logs, traces and alerts
+  bm backup full            first full backup
+  bm backup schedule        weekly, daily and monthly backups from now on
+  bm admin create <email> "<full name>"    a Super Admin account
+  bm pincodes <file.csv>    loads the India Post PIN code directory
+
+Less often
+  bm backup info | full | diff | monthly
+  bm migrate down-to <schema version>      undoes migrations (drops what they added)
+  bm db roles --rotate      new passwords for the database roles
+  bm firewall status | show | remove
+  bm stop <service>...      stops services
+  bm ps                     every container and its state
+  bm psql                   SQL prompt as the owner of the database
+
+Services: api1 api2 worker safety nginx postgres redis, and for monitoring
+grafana jaeger victoriametrics victorialogs vmalert alertmanager fluent-bit
+node-exporter postgres-exporter redis-exporter.
+
+The map of the server: deploy/SERVER.md. The runbook: deploy/OPERATIONS.md.
+EOF
+}
+
+# run <script> [arguments]: hands the task to its script in ops/.
+run() {
+  local script="$1"
+  shift
+  exec bash "$OPS_DIR/$script" "$@"
+}
+
+data_services=(postgres redis)
+monitoring_services=(jaeger victoriametrics vmalert alertmanager victorialogs fluent-bit grafana node-exporter
+  postgres-exporter redis-exporter)
+
+task="${1:-help}"
+[[ $# -gt 0 ]] && shift
+
+case "$task" in
+  help|-h|--help) usage ;;
+
+  # ---- Tasks with a script of their own ------------------------------------
+  doctor)   run doctor.sh "$@" ;;
+  secrets)  run init-secrets.sh "$@" ;;
+  secret)   run set-secret.sh "$@" ;;
+  env)      run env.sh "$@" ;;
+  build)    run build-images.sh "$@" ;;
+  deploy)   run deploy.sh "$@" ;;
+  rollback) run deploy.sh --rollback ;;
+  status)   run status.sh "$@" ;;
+  backup)   run backup.sh "$@" ;;
+  firewall) run firewall-cloudflare.sh "$@" ;;
+  db)
+    [[ "${1:-}" == roles ]] || die "usage: bm db roles [--rotate]"
+    shift
+    run db-roles.sh "$@"
+    ;;
+
+  # ---- The server itself ---------------------------------------------------
+  install)
+    require_root install
+    printf '#!/bin/sh\n# Written by "bm install": starts the bm command of the checkout.\nexec /bin/bash %q "$@"\n' "$SELF" \
+      > /usr/local/bin/bm
+    chmod 755 /usr/local/bin/bm
+    install -m 755 -o root -g root "$OPS_DIR/bm-verify.sh" /usr/local/sbin/bm-verify
+    mkdir -p "$STATE_DIR"
+    ok "bm is installed: type  bm help  from any folder"
+    ;;
+  update)
+    refuse_root
+    before="$(repo_commit)"
+    git -C "$REPO_DIR" pull --ff-only
+    after="$(repo_commit)"
+    if [[ "$before" == "$after" ]]; then
+      ok "already up to date (commit $after)"
+    else
+      ok "updated from $before to $after"
+      echo "    Nothing in service has changed. Next:  bm build <new version>  then  bm deploy <new version>"
+      cmp -s "$OPS_DIR/bm-verify.sh" /usr/local/sbin/bm-verify || echo "    The status report changed too:  bm install"
+    fi
+    ;;
+  verify)
+    exec sudo /usr/local/sbin/bm-verify
+    ;;
+
+  # ---- Starting and stopping -----------------------------------------------
+  up)
+    require_docker up "$@"
+    case "${1:-}" in
+      data)
+        bash "$OPS_DIR/doctor.sh" data --quiet || die "the pre-flight check failed: nothing was started"
+        step "Starting PostgreSQL and Redis"
+        compose up -d --wait "${data_services[@]}"
+        ok "PostgreSQL and Redis are healthy"
+        echo "    First time?  bm backup init   then   bm migrate"
+        ;;
+      monitoring)
+        bash "$OPS_DIR/doctor.sh" monitoring --quiet || die "the pre-flight check failed: nothing was started"
+        step "Starting the monitoring services"
+        compose up -d "${monitoring_services[@]}"
+        ok "started; Grafana listens on 127.0.0.1:3000 and Jaeger on 127.0.0.1:16686 only"
+        ;;
+      *) die "usage: bm up data | bm up monitoring   (the application is started by: bm deploy <version>)" ;;
+    esac
+    ;;
+  restart)
+    require_docker restart "$@"
+    [[ $# -eq 1 ]] || die "usage: bm restart <service>"
+    deploy_lock
+    step "Starting $1 afresh"
+    compose up -d --no-deps --force-recreate "$1"
+    case "$1" in
+      api1|api2)
+        wait_ready "$1" || die "$1 did not become ready: bm logs $1"
+        if service_running nginx; then compose exec -T nginx nginx -s reload; fi
+        ok "$1 is ready"
+        ;;
+      *) ok "$1 started" ;;
+    esac
+    ;;
+  stop)
+    require_docker stop "$@"
+    [[ $# -ge 1 ]] || die "usage: bm stop <service>..."
+    compose stop "$@"
+    ;;
+  ps)
+    require_docker ps
+    compose ps --all
+    ;;
+  logs)
+    require_docker logs "$@"
+    [[ $# -ge 1 ]] || die "usage: bm logs <service>"
+    compose logs --tail 100 --follow "$@"
+    ;;
+
+  # ---- The database --------------------------------------------------------
+  migrate)
+    require_docker migrate "$@"
+    deploy_lock
+    case "${1:-up}" in
+      up)
+        step "Applying the migrations"
+        compose up -d --wait postgres
+        compose run --rm migrate
+        ok "the schema is up to date"
+        ;;
+      down-to)
+        [[ "${2:-}" =~ ^[1-9][0-9]*$ ]] || die "usage: bm migrate down-to <schema version>"
+        echo "This undoes every migration after version $2 and drops what those migrations added."
+        read -r -p "Type the version again to go on: " again
+        [[ "$again" == "$2" ]] || die "not confirmed: nothing was changed"
+        compose run --rm --entrypoint /app/migrate migrate down-to -version "$2"
+        ok "the schema is at version $2"
+        ;;
+      *) die "usage: bm migrate   |   bm migrate down-to <schema version>" ;;
+    esac
+    ;;
+  psql)
+    # The owner of the database: it can change and delete everything.
+    require_docker psql
+    compose exec postgres psql -U bricksmela -d bricksmela
+    ;;
+  pincodes)
+    require_docker pincodes "$@"
+    [[ $# -eq 1 && -f "$1" ]] || die "usage: bm pincodes <file.csv>   (the India Post PIN code directory)"
+    file="$(readlink -f "$1")"
+    # The container runs as its own unprivileged user.
+    [[ "$(stat -c %A "$file")" == *r?? ]] || die "$file must be readable by everyone: chmod 644 \"$file\""
+    step "Loading the PIN code directory"
+    compose run --rm --volume "$file:/data/pincodes.csv:ro" --entrypoint /app/migrate migrate \
+      import-pincodes -file /data/pincodes.csv
+    ;;
+  admin)
+    require_docker admin "$@"
+    [[ "${1:-}" == create && $# -eq 3 ]] || die "usage: bm admin create <email> \"<full name>\""
+    echo "The temporary password and the authenticator key are shown once: have the authenticator app ready."
+    compose run --rm operator create-super-admin -email "$2" -name "$3"
+    ;;
+
+  *)
+    printf 'bm: there is no task "%s"\n\n' "$task" >&2
+    usage >&2
+    exit 2
+    ;;
+esac
