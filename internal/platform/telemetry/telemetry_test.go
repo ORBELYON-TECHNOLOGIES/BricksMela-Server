@@ -1,10 +1,12 @@
 package telemetry
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"go.opentelemetry.io/otel"
@@ -75,5 +77,24 @@ func TestMetricsAndTraces(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// TestMethodsOutsideHTTPShareOneSeries covers requests whose method is a
+// word of the client's own: they are counted together as OTHER, so a client
+// sending a new word with every request cannot grow the metrics without end.
+func TestMethodsOutsideHTTPShareOneSeries(t *testing.T) {
+	m := NewMetrics()
+	for i := range 500 {
+		m.Observe(fmt.Sprintf("X%d", i), "", http.StatusMethodNotAllowed, time.Millisecond)
+	}
+	m.Observe(http.MethodGet, "/v1/config", http.StatusOK, time.Millisecond)
+	if n := len(m.series); n != 2 {
+		t.Fatalf("%d series, want one for OTHER and one for GET", n)
+	}
+	var out strings.Builder
+	m.Write(&out)
+	if !strings.Contains(out.String(), `method="OTHER"`) || strings.Contains(out.String(), `method="X1"`) {
+		t.Fatalf("metrics: %s", out.String())
 	}
 }

@@ -73,12 +73,12 @@ func TestSupportTicketsAndDataExport(t *testing.T) {
 	if link == "" {
 		t.Fatalf("no export email: %+v", e.Mail.Sent)
 	}
-	var key2 string
+	var exportKey string
 	if err := e.App.D.Pool.QueryRow(context.Background(), `SELECT object_key FROM privacy.data_exports WHERE user_id =
-		(SELECT id FROM identity.users WHERE email = 'tina@example.com') ORDER BY requested_at DESC LIMIT 1`).Scan(&key2); err != nil {
+		(SELECT id FROM identity.users WHERE email = 'tina@example.com') ORDER BY requested_at DESC LIMIT 1`).Scan(&exportKey); err != nil {
 		t.Fatalf("export record: %v", err)
 	}
-	data, err := e.Store.Get(context.Background(), "private", key2, 50<<20)
+	data, err := e.Store.Get(context.Background(), "private", exportKey, 50<<20)
 	if err != nil {
 		t.Fatal(err)
 	}

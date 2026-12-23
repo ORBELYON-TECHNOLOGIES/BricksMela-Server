@@ -9,6 +9,7 @@ import (
 
 	"bricksmela/backend/internal/apptest"
 	"bricksmela/backend/internal/listing"
+	"bricksmela/backend/internal/platform/config"
 )
 
 // TestPoolAndQueueGauges covers OBS-01 and OBS-03: the metrics carry the
@@ -51,7 +52,7 @@ func TestPoolAndQueueGauges(t *testing.T) {
 	if v := value("bm_db_role_privileged"); v != 1 {
 		t.Fatalf("bm_db_role_privileged = %v for the owner's connection", v)
 	}
-	if v := value(`bm_build_info\{version="dev"\}`); v != 1 {
+	if v := value(`bm_build_info\{version="` + regexp.QuoteMeta(config.BuildVersion()) + `"\}`); v != 1 {
 		t.Fatalf("bm_build_info = %v", v)
 	}
 	if v := value("bm_db_pool_connections_max"); v < 1 {

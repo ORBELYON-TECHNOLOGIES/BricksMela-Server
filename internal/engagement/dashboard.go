@@ -43,6 +43,7 @@ type Lead struct {
 	History         []LeadEvent `json:"history"`
 }
 
+// LeadEvent is one status a lead was given, and when.
 type LeadEvent struct {
 	Status string    `json:"status"`
 	At     time.Time `json:"at"`
@@ -67,15 +68,38 @@ func (s *Service) leads(ctx context.Context, q db.Querier, publisherID, onlyID s
 			rows.Close()
 			return nil, err
 		}
+		// The publisher receives only what the tenant chose to share
+		// (TAG-01). The apps read "phone" as the number to contact and show
+		// a lead without one as withdrawn, so it is always filled: with the
+		// calling number when calls are shared, otherwise with the WhatsApp
+		// number. A separate calling number is never sent for a lead shared
+		// on WhatsApp only, nor the WhatsApp number for one shared for calls
+		// only when the tenant has a separate calling number.
+		var whatsapp, calling *string
 		if n, err := s.d.Cipher.Open(enc, "lead:"+ld.ID); err == nil {
-			whatsapp := "+91" + n
-			ld.Phone, ld.WhatsApp = &whatsapp, &whatsapp
+			number := "+91" + n
+			whatsapp, calling = &number, &number
 		}
 		if callEnc != nil {
+			// The tenant has a separate calling number. If it cannot be
+			// read, there is no calling number: the WhatsApp number does
+			// not stand in for it.
+			calling = nil
 			if n, err := s.d.Cipher.Open(callEnc, "lead-call:"+ld.ID); err == nil {
-				phone := "+91" + n
-				ld.Phone = &phone
+				number := "+91" + n
+				calling = &number
 			}
+		}
+		switch {
+		case ld.ShareCall && ld.ShareWhatsApp:
+			ld.Phone, ld.WhatsApp = calling, whatsapp
+			if calling == nil {
+				ld.Phone = whatsapp
+			}
+		case ld.ShareCall:
+			ld.Phone = calling
+		default:
+			ld.Phone, ld.WhatsApp = whatsapp, whatsapp
 		}
 		ld.History = []LeadEvent{}
 		out = append(out, ld)
@@ -255,10 +279,11 @@ func (s *Service) PublisherReviews(ctx context.Context, p auth.Principal) ([]Rev
 	return scanReviews(rows, "")
 }
 
-// ---------------------------------------------------------------- HTTP
+// HTTP
 
 const appCheckHeader = "X-Firebase-AppCheck"
 
+// Mount registers the tenant and publisher dashboard routes.
 func (s *Service) Mount(r chi.Router) {
 	r.Get("/listings/{id}", httpx.H(s.handleListing))
 	r.Post("/listings/{id}/reveal-number", httpx.H(s.handleReveal))

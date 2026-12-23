@@ -50,7 +50,7 @@ func (h *Handlers) handleReportDecision(w http.ResponseWriter, r *http.Request) 
 	}
 	target, id := chi.URLParam(r, "target"), chi.URLParam(r, "id")
 	var changes *search.Changes
-	err := h.write(r.Context(), "moderation", "approve", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "moderation", "approve", func(tx pgx.Tx, st *Staff) error {
 		reject := func(listingID string) error {
 			return h.mod.Decide(r.Context(), tx, st.ID, listingID, "reject", in.ReasonCode, in.Message, nil)
 		}
@@ -92,7 +92,7 @@ func (h *Handlers) handleReviewVisibility(w http.ResponseWriter, r *http.Request
 	}
 	id := chi.URLParam(r, "id")
 	var changes *search.Changes
-	err := h.write(r.Context(), "moderation", "approve", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "moderation", "approve", func(tx pgx.Tx, st *Staff) error {
 		var err error
 		if changes, err = h.eng.SetReviewVisibility(r.Context(), tx, id, in.Review, in.Reply); err != nil {
 			return err

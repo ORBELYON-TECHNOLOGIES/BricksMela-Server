@@ -6,7 +6,9 @@
 set -Eeuo pipefail
 
 OPS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-DEPLOY_DIR="$(dirname "$OPS_DIR")"
+# Root's timers start copies of these scripts kept outside the checkout (see
+# "Root's timers" below); their units say where the checkout is.
+DEPLOY_DIR="${BM_DEPLOY_DIR:-$(dirname "$OPS_DIR")}"
 REPO_DIR="$(dirname "$DEPLOY_DIR")"
 SECRETS_DIR="$DEPLOY_DIR/secrets"
 CERTS_DIR="$DEPLOY_DIR/certs"
@@ -14,9 +16,11 @@ ENV_FILE="$DEPLOY_DIR/bricksmela.env"
 # What the server remembers between commands lives outside the repository.
 STATE_DIR="${BM_STATE_DIR:-/var/lib/bricksmela}"
 RELEASE_LOG="$STATE_DIR/releases.log"
+# Results the scripts report as metrics; node-exporter reads the folder.
+METRICS_DIR="$STATE_DIR/metrics"
 POSTGRES_IMAGE="bricksmela-postgres:18-3.7"
 
-# ---- Messages --------------------------------------------------------------
+# Messages
 
 if [[ -t 1 ]]; then
   c_bold=$'\033[1m' c_green=$'\033[32m' c_yellow=$'\033[33m' c_red=$'\033[31m' c_off=$'\033[0m'
@@ -27,11 +31,14 @@ step() { printf '%s==> %s%s\n' "$c_bold" "$*" "$c_off"; }
 ok()   { printf '    %sok%s  %s\n' "$c_green" "$c_off" "$*"; }
 warn() { printf '    %swarning%s  %s\n' "$c_yellow" "$c_off" "$*" >&2; }
 die()  { printf '%serror%s  %s\n' "$c_red" "$c_off" "$*" >&2; exit 1; }
+# The step to take next. "bm release" takes those steps itself, so a script
+# it starts stays silent about them.
+hint() { [[ -n "${BM_IN_RELEASE:-}" ]] || printf '    %s\n' "$*"; }
 
 # A command that fails without a message of its own still says where.
 trap 'printf "%sstopped%s  %s, line %s\n" "$c_red" "$c_off" "${BASH_SOURCE[0]##*/}" "$LINENO" >&2' ERR
 
-# ---- Who runs it -----------------------------------------------------------
+# Who runs it
 
 # Docker is for root only on the server (the admin user is not in the docker
 # group, which would be root without a password). A script that needs Docker
@@ -58,16 +65,100 @@ own_like_deploy_dir() {
   return 0
 }
 
-# ---- Versions --------------------------------------------------------------
+# Runs a command as the owner of the checkout, also when root calls it. Git
+# and the secrets belong to that user: GitHub knows its SSH key, and a file
+# root left in the repository would block the next update.
+as_owner() {
+  local owner
+  owner="$(stat -c %U "$REPO_DIR")"
+  if [[ $EUID -eq 0 && "$owner" != root ]]; then
+    sudo -u "$owner" -H -- "$@"
+  else
+    "$@"
+  fi
+}
 
+# Root's timers
+
+# The backup and firewall timers run as root, and the checkout belongs to the
+# admin user. A timer that started a script from the checkout would hand root
+# to whoever got into that account: at the next run, and without its sudo
+# password. The timers therefore start copies that belong to root, kept
+# outside the checkout, and the status report that sudo runs without a
+# password is such a copy too. "bm install" and every release make them
+# current.
+ROOT_OPS_DIR=/usr/local/lib/bricksmela/ops
+ROOT_SCRIPTS=(lib.sh backup.sh firewall-cloudflare.sh)
+VERIFY_COMMAND=/usr/local/sbin/bm-verify
+
+install_root_scripts() {
+  local name
+  [[ "$OPS_DIR" != "$ROOT_OPS_DIR" ]] || return 0
+  install -d -m 755 -o root -g root "$(dirname "$ROOT_OPS_DIR")" "$ROOT_OPS_DIR"
+  for name in "${ROOT_SCRIPTS[@]}"; do
+    install -m 755 -o root -g root "$OPS_DIR/$name" "$ROOT_OPS_DIR/$name"
+  done
+  install -m 755 -o root -g root "$OPS_DIR/bm-verify.sh" "$VERIFY_COMMAND"
+}
+
+# Whether root's copies are the same as the scripts of the checkout.
+root_scripts_current() {
+  local name
+  for name in "${ROOT_SCRIPTS[@]}"; do
+    cmp -s "$OPS_DIR/$name" "$ROOT_OPS_DIR/$name" || return 1
+  done
+  cmp -s "$OPS_DIR/bm-verify.sh" "$VERIFY_COMMAND"
+}
+
+# Makes root's copies current and writes the installed timers again, so that
+# one written before the copies existed starts a copy from now on.
+refresh_root_scripts() {
+  install_root_scripts
+  # node-exporter reads this folder from its first start.
+  install -d -m 755 "$STATE_DIR" "$METRICS_DIR"
+  bash "$OPS_DIR/backup.sh" units
+  bash "$OPS_DIR/firewall-cloudflare.sh" units
+}
+
+# Versions
+
+# A version is three numbers, as in 1.0.0.
 valid_version() {
-  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || die "\"$1\" is not a version: use numbers like 1.4.0"
+  [[ "$1" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "\"$1\" is not a version: three numbers, as in 1.0.0"
+}
+
+# The version of the code that is checked out: the VERSION file at the top of
+# the repository. The programs are built with the same file, so an image and
+# the programs inside it carry one number. It changes in a commit, never on
+# the server.
+source_version() {
+  local version=''
+  if [[ -f "$REPO_DIR/VERSION" ]]; then
+    version="$(tr -d '[:space:]' < "$REPO_DIR/VERSION")"
+  fi
+  [[ -n "$version" ]] || die "the VERSION file at the top of the repository is missing or empty"
+  valid_version "$version"
+  printf '%s\n' "$version"
 }
 
 # releases.log holds one line per deploy: time, version, source commit, result.
 release_current() {
   [[ -f "$RELEASE_LOG" ]] || return 0
   awk '$4 == "deployed" { v = $2 } END { if (v != "") print v }' "$RELEASE_LOG"
+}
+
+# The commit the version in service was built from.
+release_current_commit() {
+  [[ -f "$RELEASE_LOG" ]] || return 0
+  awk '$4 == "deployed" { c = $3 } END { if (c != "") print c }' "$RELEASE_LOG"
+}
+
+# The commit a version was last put into service from; nothing if it never
+# was. A version that was replaced or rolled back from still counts: its
+# number has been public.
+release_commit_of() {
+  [[ -f "$RELEASE_LOG" ]] || return 0
+  awk -v version="$1" '$4 == "deployed" && $2 == version { c = $3 } END { if (c != "") print c }' "$RELEASE_LOG"
 }
 
 # The version that was in service before the current one.
@@ -82,15 +173,11 @@ release_record() {
 }
 
 # The version Compose is given when a command names none: the one in service,
-# or before the first deploy the newest one built.
+# or before the first deploy the version of the checkout.
 release_version() {
   local version
   version="$(release_current)"
-  # Sorted here by build time: the order "docker image ls" prints in is not
-  # the same in every Docker version.
-  [[ -n "$version" ]] || version="$(docker image ls bricksmela-backend --format '{{.CreatedAt}}|{{.Tag}}' \
-    | sort -r | awk -F'|' 'NR == 1 { print $2 }')"
-  [[ -n "$version" ]] || die "no version is built yet: bm build <version>"
+  [[ -n "$version" ]] || version="$(source_version)"
   printf '%s\n' "$version"
 }
 
@@ -108,7 +195,13 @@ repo_commit() {
   git -c "safe.directory=$REPO_DIR" -C "$REPO_DIR" rev-parse --short=12 HEAD 2>/dev/null || echo unknown
 }
 
-# ---- Compose ---------------------------------------------------------------
+# Fetches the newest commit of the checked-out branch. Only a fast-forward
+# is accepted: a checkout that was changed on the server is never merged.
+update_code() {
+  as_owner git -C "$REPO_DIR" pull --ff-only --quiet
+}
+
+# Compose
 
 # Every Compose call goes through here: both files, the right folder, and a
 # version, which the Compose file demands even for "ps" or "logs".
@@ -147,12 +240,16 @@ wait_ready() {
   return 1
 }
 
-# ---- One at a time ---------------------------------------------------------
+# One at a time
 
 # Two deploys, or a deploy and a restore, must never run together. The lock
-# is released by the kernel when the script ends, however it ends.
+# is released by the kernel when the script ends, however it ends. A script
+# that holds it passes it on to the scripts it starts (bm release starts
+# several), which then do not ask for it a second time.
 deploy_lock() {
+  [[ -z "${BM_LOCK_HELD:-}" ]] || return 0
   mkdir -p "$STATE_DIR"
   exec 9> "$STATE_DIR/deploy.lock"
   flock -n 9 || die "another deploy or maintenance command is running; try again when it has finished"
+  export BM_LOCK_HELD=1
 }

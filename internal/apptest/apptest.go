@@ -1,7 +1,8 @@
 // Package apptest runs the whole API in tests: real PostgreSQL + PostGIS,
 // an in-process Redis, a controllable clock, and test doubles for outside
-// services (email, WhatsApp, push, object storage, Razorpay). Jobs run when
-// a test asks, so every step is deterministic. Imported by tests only.
+// services (email, WhatsApp, push, object storage, the payment gateways).
+// Jobs run when a test asks, so every step is deterministic. Imported by
+// tests only.
 package apptest
 
 import (
@@ -90,12 +91,14 @@ type Clock struct {
 	now time.Time
 }
 
+// Now is the time the clock shows.
 func (c *Clock) Now() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.now
 }
 
+// Advance moves the clock forward by d.
 func (c *Clock) Advance(d time.Duration) {
 	c.mu.Lock()
 	c.now = c.now.Add(d)
@@ -141,7 +144,7 @@ func New(t testing.TB) *Env {
 	sms := &messaging.MSG91{AuthKey: "msg91-key", OTPTemplateID: "otp-template", BaseURL: e.Texts.server.URL,
 		Client: d.Breakers.Client("msg91", app.ProviderTimeout)}
 	d.SMS, d.SMSTexts = sms, sms
-	waTexts := &messaging.WhatsApp{PhoneNumberID: "pn1", Token: "wa-token", Template: "wa-otp", Language: "en",
+	waTexts := &messaging.WhatsApp{PhoneNumberID: "wa-number", Token: "wa-token", Template: "wa-otp", Language: "en",
 		BaseURL: e.Texts.server.URL, Client: d.Breakers.Client("whatsapp", app.ProviderTimeout)}
 	d.WhatsAppTexts, d.WhatsAppDocs = waTexts, waTexts
 	d.Mail, d.WhatsApp, d.Push, d.Objects = e.Mail, e.WA, e.Push, e.Store
@@ -164,7 +167,7 @@ func New(t testing.TB) *Env {
 	return e
 }
 
-// ---------------------------------------------------------------- jobs
+// Jobs
 
 // UseGateway makes another gateway take new payments, as BM_PAYMENT_GATEWAY
 // does (the move from Cashfree to Razorpay).
@@ -234,7 +237,7 @@ func (e *Env) Jobs(kind string) int {
 	return n
 }
 
-// ---------------------------------------------------------------- HTTP
+// HTTP
 
 // Client calls the API as one user.
 type Client struct {
@@ -244,6 +247,9 @@ type Client struct {
 	Refresh string
 	Device  string
 	Browser bool
+	// IP is the address the request is seen to come from (the header
+	// Cloudflare sets); empty for the test server's own.
+	IP string
 }
 
 // Client makes a client for /v1 (or /admin/v1).
@@ -304,6 +310,9 @@ func (c *Client) do(method, path string, body any, idem string) *Response {
 	if c.Browser {
 		req.Header.Set("User-Agent", "Mozilla/5.0 test")
 	}
+	if c.IP != "" {
+		req.Header.Set("CF-Connecting-IP", c.IP)
+	}
 	if c.Access != "" {
 		req.Header.Set("Authorization", "Bearer "+c.Access)
 	}
@@ -333,25 +342,29 @@ func (r *Response) Must(t testing.TB, status int) *Response {
 // Key makes an idempotency key.
 func Key() string { return hex.EncodeToString(key(16)) }
 
-// ---------------------------------------------------------------- doubles
+// Doubles
 
 // Mail records sent email.
 type Mail struct {
 	mu   sync.Mutex
 	Sent []messaging.Email
+	// Down makes every send fail, as when the mail provider is unreachable.
+	Down bool
 }
 
 func (m *Mail) Send(_ context.Context, e messaging.Email) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if m.Down {
+		return errors.New("mail provider unreachable")
+	}
 	m.Sent = append(m.Sent, e)
 	return nil
 }
 
 var codeRe = regexp.MustCompile(`\b[0-9]{6}\b`)
 
-// Code is the last code emailed to an address.
-// Count is how many emails were sent with subject containing text.
+// Count is how many emails were sent with a subject containing text.
 func (m *Mail) Count(text string) int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -364,6 +377,7 @@ func (m *Mail) Count(text string) int {
 	return n
 }
 
+// Code is the last code emailed to an address.
 func (m *Mail) Code(to string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -390,6 +404,7 @@ func (w *WhatsApp) SendCode(_ context.Context, to, code string) error {
 	return nil
 }
 
+// Code is the last code sent to a number.
 func (w *WhatsApp) Code(to string) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -548,7 +563,7 @@ func newTexts(t testing.TB) *Texts {
 	x := &Texts{media: map[string][]byte{}}
 	x.server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// WhatsApp media upload (multipart): the file is kept under an ID.
-		if r.URL.Path == "/pn1/media" {
+		if r.URL.Path == "/wa-number/media" {
 			r.Body = http.MaxBytesReader(w, r.Body, 10<<20)
 			// #nosec G120 -- the body is capped at 10 MB just above
 			if r.Header.Get("Authorization") != "Bearer wa-token" || r.ParseMultipartForm(10<<20) != nil ||
@@ -601,7 +616,7 @@ func newTexts(t testing.TB) *Texts {
 			}
 			x.add(Text{Channel: "sms", To: to, Template: tpl, Vars: vars})
 			_, _ = w.Write([]byte(`{"type":"success","message":"3763646c3058373530393134"}`))
-		case r.URL.Path == "/pn1/messages":
+		case r.URL.Path == "/wa-number/messages":
 			if r.Header.Get("Authorization") != "Bearer wa-token" {
 				w.WriteHeader(http.StatusUnauthorized)
 				return
@@ -681,11 +696,16 @@ func (x *Texts) Of(channel string) []Text {
 type Push struct {
 	mu   sync.Mutex
 	Sent []messaging.Push
+	// FailToken is a device the push service cannot reach at present.
+	FailToken string
 }
 
 func (p *Push) Send(_ context.Context, m messaging.Push) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	if p.FailToken != "" && m.Token == p.FailToken {
+		return errors.New("push service unreachable")
+	}
 	p.Sent = append(p.Sent, m)
 	return nil
 }
@@ -854,8 +874,6 @@ func newRazorpay(t testing.TB) *Razorpay {
 	return r
 }
 
-// Pay records a captured payment for a Razorpay order and returns the
-// payment ID and the checkout signature the app would receive.
 // Orders is how many provider orders were created.
 func (r *Razorpay) Orders() int {
 	r.mu.Lock()
@@ -863,6 +881,8 @@ func (r *Razorpay) Orders() int {
 	return len(r.orders)
 }
 
+// Pay records a captured payment for a Razorpay order and returns the
+// payment ID and the checkout signature the app would receive.
 func (r *Razorpay) Pay(orderID string, amount int64) (string, string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -885,7 +905,7 @@ func (r *Razorpay) Fail(orderID string, amount int64) string {
 	return id
 }
 
-// ---------------------------------------------------------------- Cashfree
+// Cashfree
 
 // Cashfree is a stand-in for the Cashfree PG API (version 2026-01-01):
 // orders and subscriptions.

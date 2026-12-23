@@ -33,7 +33,7 @@ func FuzzText(f *testing.F) {
 		_ = EscapeLike(s)
 		_, _ = ContainsPhrase(s, []string{"for sale", "resale"})
 		if e, ok := Email(s); ok {
-			if again, ok2 := Email(e); !ok2 || again != e {
+			if again, stillValid := Email(e); !stillValid || again != e {
 				t.Fatalf("Email(%q) = %q does not read back", s, e)
 			}
 		}

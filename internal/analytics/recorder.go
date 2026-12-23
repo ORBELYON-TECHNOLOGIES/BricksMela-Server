@@ -48,6 +48,8 @@ type Recorder struct {
 	kick     chan struct{}
 }
 
+// New returns a Recorder that writes to pool. Nothing is written until Run
+// is started or Flush is called.
 func New(pool *pgxpool.Pool) *Recorder {
 	return &Recorder{pool: pool, stats: map[statKey]*stat{}, kick: make(chan struct{}, 1)}
 }

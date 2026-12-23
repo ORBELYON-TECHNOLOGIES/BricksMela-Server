@@ -371,6 +371,8 @@ func (m MoveIn) Total() int64 {
 	return t
 }
 
+// ComputeMoveIn works out the move-in cost of a listing, or of one room
+// option when option is given.
 func ComputeMoveIn(c *Content, publisherRole string, option *RoomOption) MoveIn {
 	m := MoveIn{Items: map[string]int64{}, NotStated: []string{}}
 	rent := c.DisplayRentPaise()
@@ -418,7 +420,8 @@ func ComputeMoveIn(c *Content, publisherRole string, option *RoomOption) MoveIn 
 
 var visibleStatuses = []string{Live, LiveNotConfirmed, PausedNotConfirmed}
 
-// Final: a moderator's rejection or a deletion is final (BR-22).
+// Final reports whether the status can never change again: a moderator's
+// rejection or a deletion (BR-22).
 func Final(status string) bool { return status == Rejected || status == Deleted }
 
 // Allowed reports a permitted status change (section 5.9), mirroring the
@@ -458,14 +461,15 @@ func Allowed(from, to string) bool {
 	return false
 }
 
-// CanEdit: editable unless final, suspended or paused for an expired plan.
+// CanEdit reports whether the listing may be edited: not when final,
+// suspended or paused for an expired plan.
 func CanEdit(status string) bool {
 	return !Final(status) && status != Suspended && status != PausedPlanExpired
 }
 
-// NeedsReview: edits to category, address / PIN code / locality, keyword or
-// aliases return a live listing to Pending Review with a new signature
-// (section 5.8).
+// NeedsReview reports whether an edit returns a live listing to Pending
+// Review with a new signature: a change to category, address / PIN code /
+// locality, keyword or aliases (section 5.8).
 func NeedsReview(before, after *Content) bool {
 	if before.CategoryOr() != after.CategoryOr() {
 		return true
@@ -480,7 +484,7 @@ func NeedsReview(before, after *Content) bool {
 	return !slices.Equal(before.Aliases, after.Aliases)
 }
 
-// ---------------------------------------------------------------- helpers
+// Helpers
 
 func cut(s string, n int) string {
 	if text.Len(s) <= n {

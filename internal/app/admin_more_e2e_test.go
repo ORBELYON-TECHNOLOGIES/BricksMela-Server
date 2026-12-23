@@ -92,6 +92,13 @@ func TestAdminOperations(t *testing.T) {
 		r.Status != http.StatusUnauthorized {
 		t.Fatalf("a paused promo: %s", r.Raw)
 	}
+	// Resuming gives the discount out again: it needs the authenticator
+	// code, as creating the promo code did.
+	if r := super.c.Do(http.MethodPatch, "/promo/MONSOON20", map[string]any{"paused": false}, ""); r.Status == http.StatusNoContent {
+		t.Fatalf("a promo resumed without a code: %s", r.Raw)
+	}
+	written(t, super.c.Do(http.MethodPatch, "/promo/MONSOON20", map[string]any{"paused": false, "totp": super.totp(e)}, ""))
+	written(t, super.c.Do(http.MethodPatch, "/promo/MONSOON20", map[string]any{"paused": true}, ""))
 
 	// Prices are versioned; a price below the shown one is required.
 	if r := super.c.Do(http.MethodPost, "/prices/tenant7", map[string]any{"pricePaise": 60000, "shownPaise": 30000, "totp": super.totp(e)}, ""); r.Code() != "VALIDATION_ERROR" {

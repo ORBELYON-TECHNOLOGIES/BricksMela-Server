@@ -8,8 +8,7 @@
 #   bm env set NAME VALUE     sets one, for example:
 #                             bm env set BM_R2_ACCOUNT_ID 0123abcd...
 #
-# The services read the file when they start: run "bm deploy <version>" after
-# a change.
+# The services read the file when they start: run "bm deploy" after a change.
 . "$(dirname "$0")/lib.sh"
 refuse_root
 

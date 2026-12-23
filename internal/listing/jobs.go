@@ -26,6 +26,7 @@ func (AvailabilityArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, UniqueOpts: river.UniqueOpts{ByPeriod: 30 * time.Minute}}
 }
 
+// AvailabilityWorker runs AvailabilityArgs jobs.
 type AvailabilityWorker struct {
 	river.WorkerDefaults[AvailabilityArgs]
 	S *Service
@@ -117,6 +118,7 @@ type RetentionArgs struct{}
 func (RetentionArgs) Kind() string                 { return "listing.retention" }
 func (RetentionArgs) InsertOpts() river.InsertOpts { return river.InsertOpts{Queue: jobs.QueueDefault} }
 
+// RetentionWorker runs RetentionArgs jobs.
 type RetentionWorker struct {
 	river.WorkerDefaults[RetentionArgs]
 	S *Service
@@ -254,6 +256,7 @@ func (OrphanPhotoArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, UniqueOpts: river.UniqueOpts{ByArgs: true, ByPeriod: time.Hour}}
 }
 
+// OrphanPhotoWorker runs OrphanPhotoArgs jobs.
 type OrphanPhotoWorker struct {
 	river.WorkerDefaults[OrphanPhotoArgs]
 	S *Service
@@ -300,8 +303,10 @@ func (w *OrphanPhotoWorker) Work(ctx context.Context, job *river.Job[OrphanPhoto
 			return err
 		}
 		if p.object != "" {
-			if err := s.d.Objects.Delete(ctx, s.d.Cfg.R2PrivateBucket, p.object); err != nil {
-				return err
+			for _, key := range []string{p.object, ThumbKey(p.object)} {
+				if err := s.d.Objects.Delete(ctx, s.d.Cfg.R2PrivateBucket, key); err != nil {
+					return err
+				}
 			}
 		}
 		if _, err := s.d.Pool.Exec(ctx, `DELETE FROM media.photos WHERE id = $1`, p.id); err != nil {
@@ -324,6 +329,7 @@ func (RelocateArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, MaxAttempts: 10}
 }
 
+// RelocateWorker runs RelocateArgs jobs.
 type RelocateWorker struct {
 	river.WorkerDefaults[RelocateArgs]
 	S *Service

@@ -19,8 +19,6 @@ import (
 	"bricksmela/backend/migrations"
 )
 
-// Open connects a pool sized to the CPU (section 22.1) unless maxConns is set.
-// Options adjust the configuration (tests attach a statement recorder).
 // AppRole is the PostgreSQL role the API and the worker connect as
 // (migration 00020): it reads and writes rows and owns nothing. Migrations
 // run as the owner of the schema, a different role.
@@ -37,6 +35,8 @@ func Privileged(ctx context.Context, pool *pgxpool.Pool) (role string, privilege
 	return role, privileged, err
 }
 
+// Open connects a pool sized to the CPU (section 22.1) unless maxConns is set.
+// Options adjust the configuration (tests attach a statement recorder).
 func Open(ctx context.Context, url string, maxConns int32, options ...func(*pgxpool.Config)) (*pgxpool.Pool, error) {
 	cfg, err := pgxpool.ParseConfig(url)
 	if err != nil {
@@ -166,7 +166,7 @@ type hooked struct {
 
 // AfterCommit runs fn once tx has committed, and not at all if it is rolled
 // back. It is for effects outside the database that other requests act on at
-// once - a cache version, a published message: done inside the transaction
+// once (a cache version, a published message): done inside the transaction
 // they would be seen before the data is, and a reader in that gap would
 // cache the old data under the new version. A transaction that Tx did not
 // start has no commit to wait for here, so fn runs at once.

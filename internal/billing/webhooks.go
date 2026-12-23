@@ -127,6 +127,8 @@ func (s *Service) gatewayEvent(ctx context.Context, gateway string, ev payments.
 		_, err := s.d.Pool.Exec(ctx, `UPDATE billing.payments SET status = 'refunded' WHERE provider = $1 AND provider_payment_id = $2
 			AND status IN ('refundPending', 'duplicateReview')`, gateway, ev.RefundedPaymentID)
 		return err
+	case payments.EventRefundNotPaid:
+		return s.refundNotPaid(ctx, gateway, ev.RefundID, ev.RefundedPaymentID)
 	}
 	return nil
 }
@@ -177,14 +179,49 @@ func (s *Service) subscriptionCharged(ctx context.Context, gateway, subscription
 			return err
 		}
 		renewal.subscriptionRef = &subscriptionID
-		if pay.AmountPaise != renewal.Breakdown.Total() || pay.Currency != "INR" {
+		if pay.Currency != "INR" {
 			return s.toReconciliation(ctx, tx, renewal, "renewal amount does not match")
+		}
+		// The debit renews a plan only while its mandate is still the
+		// plan's. A mandate replaced by a later purchase, or left running
+		// after a refund or a closed account, was to be cancelled and the
+		// cancellation has not reached the gateway yet: its debit buys
+		// nothing. The payment is held for its refund and the mandate is
+		// cancelled again.
+		current, err := s.mandateCurrent(ctx, tx, renewal.userID, renewal.audience, subscriptionID)
+		if err != nil {
+			return err
+		}
+		if !current {
+			if err := s.d.Jobs.InsertTx(ctx, tx, CancelSubscriptionArgs{SubscriptionID: subscriptionID, Gateway: gateway}, nil); err != nil {
+				return err
+			}
+			return s.hold(ctx, tx, renewal, gateway, pay.ID, pay.AmountPaise, "debited by a mandate that is no longer the plan's")
+		}
+		if pay.AmountPaise != renewal.Breakdown.Total() {
+			return s.hold(ctx, tx, renewal, gateway, pay.ID, pay.AmountPaise, "renewal amount does not match")
 		}
 		return s.fulfil(ctx, tx, renewal, gateway, pay.ID, pay.AmountPaise)
 	})
 }
 
-// ---------------------------------------------------------------- Google Play notifications
+// mandateCurrent reports whether a mandate is the one the user's plan is
+// renewed by. It takes the lock a grant takes, so a purchase settled at the
+// same moment is seen either wholly or not at all.
+func (s *Service) mandateCurrent(ctx context.Context, tx pgx.Tx, userID, audience, subscriptionID string) (bool, error) {
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "entitlement:"+userID+":"+audience); err != nil {
+		return false, err
+	}
+	var current bool
+	err := tx.QueryRow(ctx, `SELECT coalesce(subscription_id = $3, false) AND (auto_renew OR status <> 'ended')
+		FROM billing.entitlements WHERE user_id = $1 AND audience = $2 FOR UPDATE`, userID, audience, subscriptionID).Scan(&current)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return current, err
+}
+
+// Google Play notifications
 
 type playNotification struct {
 	PackageName              string `json:"packageName"`
@@ -327,7 +364,7 @@ func (s *Service) playRenewal(ctx context.Context, token string) error {
 		if err != nil {
 			return err
 		}
-		newEnd := ist.Date(pp.ExpiryTime).AddDate(0, 0, 1).Add(-time.Second).UTC()
+		newEnd := playPaidUntil(pp.ExpiryTime)
 		if ends != nil && !newEnd.After(*ends) {
 			return nil
 		}
@@ -370,8 +407,10 @@ func (s *Service) endByToken(ctx context.Context, token string) error {
 	})
 }
 
-// ---------------------------------------------------------------- HTTP
+// HTTP
 
+// Mount registers the billing routes. playVerifier checks the sender of
+// Google Play's notifications.
 func (s *Service) Mount(r chi.Router, playVerifier *jwt.Verifier) {
 	r.Get("/plans", httpx.H(s.handlePlans))
 	r.Post("/promo/validate", httpx.H(s.handleQuote))

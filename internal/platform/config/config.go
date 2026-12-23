@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"bricksmela/backend"
 )
 
 // Env names the deployment. Production refuses to start with anything unsafe.
@@ -24,6 +26,7 @@ const (
 	Production  Env = "production"
 )
 
+// Config is every setting of the API and the worker, read once at start.
 type Config struct {
 	Env      Env
 	HTTPAddr string // API listen address, e.g. ":8080"
@@ -143,17 +146,16 @@ type Config struct {
 	FCMProjectID           string
 }
 
-// Load reads and validates the configuration.
-// buildVersion is the version written into the binary when it is built
-// (Dockerfile: -ldflags "-X …/config.buildVersion=1.2.0"); a plain go build
-// leaves "dev".
-var buildVersion = "dev"
+// buildVersion is the version of the source tree this binary was built
+// from: the VERSION file at the top of the repository, compiled in.
+var buildVersion = backend.Version()
 
 // BuildVersion is the version this binary was built as. Config.Version is
 // what the deployment says is running (BM_VERSION); the two differ when an
 // image was tagged or started with the wrong version.
 func BuildVersion() string { return buildVersion }
 
+// Load reads and validates the configuration.
 func Load() (*Config, error) {
 	var errs []error
 	sec := func(name string) string {

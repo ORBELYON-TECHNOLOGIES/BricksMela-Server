@@ -46,7 +46,7 @@ func (s *Service) RunClosure(ctx context.Context, tx pgx.Tx, userID, reason stri
 	return nil
 }
 
-// ---------------------------------------------------------------- WhatsApp
+// WhatsApp
 
 // RequestWhatsAppCode sends a code to a number over WhatsApp (BR-33): 6
 // digits, 10 minutes, 5 attempts, resend after 60 s, at most 5 per number per
@@ -97,7 +97,9 @@ func (s *Service) RequestWhatsAppCode(ctx context.Context, p auth.Principal, num
 	case err != nil:
 		return err
 	}
-	_, _, err = s.d.KV.Daily(ctx, "otp:wa:"+n, st.Int(settings.OTPPerDay))
+	// Counted even if the client has gone: the message was sent, and a
+	// request dropped at this point must not be a way around the daily cap.
+	_, _, err = s.d.KV.Daily(context.WithoutCancel(ctx), "otp:wa:"+n, st.Int(settings.OTPPerDay))
 	return err
 }
 
@@ -141,7 +143,7 @@ func (s *Service) VerifiedNumber(ctx context.Context, q db.Querier, userID strin
 	return s.d.Cipher.Open(enc, "phone:"+userID)
 }
 
-// ---------------------------------------------------------------- profile
+// Profile
 
 // ChangeName changes the full name with an email code (AUTH-08). Existing
 // declarations keep the old name; the change is recorded.
@@ -164,6 +166,21 @@ func (s *Service) ChangeName(ctx context.Context, p auth.Principal, name, code s
 		}
 		if err := audit(ctx, tx, s.d.Now(), "user.nameChanged", p.UserID, u.FullName, n); err != nil {
 			return err
+		}
+		// The ID check vouched for the old name. The name on the ID is not
+		// kept, so the new one cannot be compared with it: the Verified ID
+		// badge goes until the ID is checked again.
+		tag, err := tx.Exec(ctx, `UPDATE identity.kyc SET status = 'failed', failure = 'nameChanged', verified_at = NULL
+			WHERE user_id = $1 AND status = 'verified'`, p.UserID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() > 0 {
+			if err := notify.PushTx(ctx, s.d, tx, notify.PushArgs{UserID: p.UserID, Title: "Verify your ID again",
+				Body: "Your name was changed, so the Verified ID badge was removed. Verify your ID again to get it back.",
+				Data: map[string]string{"screen": "kyc"}}); err != nil {
+				return err
+			}
 		}
 		out, err = s.Load(ctx, tx, p.UserID)
 		return err
@@ -272,6 +289,8 @@ type Prefs struct {
 	Promotional bool     `json:"promotional"`
 }
 
+// Prefs returns the user's notification preferences. A user who never saved
+// any has every type on and promotional messages off.
 func (s *Service) Prefs(ctx context.Context, userID string) (Prefs, error) {
 	p := Prefs{}
 	err := s.d.Pool.QueryRow(ctx, `SELECT enabled, promotional FROM profile.notification_prefs WHERE user_id = $1`, userID).
@@ -307,7 +326,11 @@ func (s *Service) SavePrefs(ctx context.Context, userID string, in Prefs) (Prefs
 	return Prefs{Enabled: enabled, Promotional: in.Promotional}, err
 }
 
-// RegisterDevice stores this session's push token.
+// RegisterDevice stores this session's push token. A token names one app
+// installation, which is signed in to one session at a time: any other
+// session that still holds it is an earlier sign-in on the same phone whose
+// sign-out did not reach the server, and loses it. Otherwise that account's
+// notifications would go on arriving on a phone someone else now uses.
 func (s *Service) RegisterDevice(ctx context.Context, p auth.Principal, token, platform string) error {
 	if token == "" || len(token) > 4096 {
 		return apperr.Field("pushToken", "Invalid push token.")
@@ -315,14 +338,19 @@ func (s *Service) RegisterDevice(ctx context.Context, p auth.Principal, token, p
 	if platform != "ios" && platform != "web" {
 		platform = "android"
 	}
-	_, err := s.d.Pool.Exec(ctx, `INSERT INTO profile.devices (user_id, session_id, push_token, platform, updated_at)
-		VALUES ($1, $2, $3, $4, $5)
-		ON CONFLICT (session_id) DO UPDATE SET push_token = excluded.push_token, platform = excluded.platform, updated_at = excluded.updated_at`,
-		p.UserID, p.SessionID, token, platform, s.d.Now())
-	return err
+	return db.Tx(ctx, s.d.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `DELETE FROM profile.devices WHERE push_token = $1 AND session_id <> $2`, token, p.SessionID); err != nil {
+			return err
+		}
+		_, err := tx.Exec(ctx, `INSERT INTO profile.devices (user_id, session_id, push_token, platform, updated_at)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (session_id) DO UPDATE SET push_token = excluded.push_token, platform = excluded.platform, updated_at = excluded.updated_at`,
+			p.UserID, p.SessionID, token, platform, s.d.Now())
+		return err
+	})
 }
 
-// ---------------------------------------------------------------- deletion
+// Deletion
 
 // DeleteAccount deletes the signed-in account after an email code (DATA-02).
 func (s *Service) DeleteAccount(ctx context.Context, p auth.Principal, code string) error {
@@ -390,12 +418,25 @@ func (s *Service) ConfirmWebDeletion(ctx context.Context, email, code string) er
 func (s *Service) closeAccount(ctx context.Context, userID string) error {
 	err := db.Tx(ctx, s.d.Pool, func(tx pgx.Tx) error {
 		now := s.d.Now()
-		var email, name string
-		if err := tx.QueryRow(ctx, `UPDATE identity.users SET status = 'deleted', deleted_at = $2, updated_at = $2
-			WHERE id = $1 AND status <> 'deleted' RETURNING email, full_name`, userID, now).Scan(&email, &name); err != nil {
-			if errors.Is(err, pgx.ErrNoRows) {
-				return nil
+		var email, name, status string
+		var suspendedUntil *time.Time
+		err := tx.QueryRow(ctx, `SELECT email, full_name, status, suspended_until FROM identity.users
+			WHERE id = $1 AND status <> 'deleted' FOR UPDATE`, userID).Scan(&email, &name, &status, &suspendedUntil)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		// Deleting the account is no way out of a suspension: the email and
+		// the verified numbers cannot be used for another account until the
+		// suspension would have ended (for one without an end date: at all).
+		if status == "suspended" && (suspendedUntil == nil || suspendedUntil.After(now)) {
+			if err := s.block(ctx, tx, userID, email, suspendedUntil); err != nil {
+				return err
 			}
+		}
+		if _, err := tx.Exec(ctx, `UPDATE identity.users SET status = 'deleted', deleted_at = $2, updated_at = $2 WHERE id = $1`, userID, now); err != nil {
 			return err
 		}
 		if err := s.RevokeAll(ctx, tx, userID, "", "accountDeleted"); err != nil {
@@ -417,7 +458,7 @@ func audit(ctx context.Context, tx pgx.Tx, now time.Time, action, target, before
 	return err
 }
 
-// ---------------------------------------------------------------- sanctions (section 3.5)
+// Sanctions (section 3.5)
 
 // Ban removes an account for good: listings removed, plans ended without
 // refund, leads withdrawn, sessions revoked; the email and verified number
@@ -432,24 +473,9 @@ func (s *Service) Ban(ctx context.Context, tx pgx.Tx, userID, reason string) err
 	if err != nil {
 		return err
 	}
-	now := s.d.Now()
-	if _, err := tx.Exec(ctx, `INSERT INTO identity.blocked_identities (kind, value_hash, user_id, created_at) VALUES ('email', $1, $2, $3)
-		ON CONFLICT DO NOTHING`, s.d.Cipher.Index("email", email), userID, now); err != nil {
+	// The email and both verified numbers are blocked from new accounts.
+	if err := s.block(ctx, tx, userID, email, nil); err != nil {
 		return err
-	}
-	// Both verified numbers are blocked from new accounts.
-	for _, get := range []func(context.Context, db.Querier, string) (string, error){s.VerifiedNumber, s.callingNumber} {
-		number, err := get(ctx, tx, userID)
-		if err != nil {
-			return err
-		}
-		if number == "" {
-			continue
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO identity.blocked_identities (kind, value_hash, user_id, created_at) VALUES ('phone', $1, $2, $3)
-			ON CONFLICT DO NOTHING`, s.d.Cipher.Index("phone", number), userID, now); err != nil {
-			return err
-		}
 	}
 	if err := s.RevokeAll(ctx, tx, userID, "", "banned"); err != nil {
 		return err

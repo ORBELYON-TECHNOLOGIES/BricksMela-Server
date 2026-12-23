@@ -28,6 +28,8 @@ import (
 	"bricksmela/backend/internal/platform/settings"
 )
 
+// Service is the search module: results, counts, helpers, and recent and
+// saved searches.
 type Service struct {
 	d   *core.Deps
 	loc *catalog.Locations
@@ -38,6 +40,7 @@ type Service struct {
 	sitemap sitemapMemo
 }
 
+// New builds the search module on the shared location dictionary.
 func New(d *core.Deps, loc *catalog.Locations) *Service { return &Service{d: d, loc: loc} }
 
 // Preview is the free preview of BR-10 (bm_api previewFromJson): it is built
@@ -62,7 +65,7 @@ type Preview struct {
 // PreviewOf builds a preview from a card and live numbers.
 func (s *Service) PreviewOf(id string, c Card, ratingAvg float64, ratingCount int, featured bool) Preview {
 	p := Preview{ID: id, Name: c.Name, Category: c.Category, PublisherRole: c.PublisherRole, City: c.City,
-		RentPaise: c.RentPaise, RentIsFrom: c.RentIsFrom, RatingAvg: round1(ratingAvg), RatingCount: ratingCount,
+		RentPaise: c.RentPaise, RentIsFrom: c.RentIsFrom, RatingAvg: roundToTenth(ratingAvg), RatingCount: ratingCount,
 		LockedPhotoCount: c.LockedPhotoCount, Featured: featured}
 	if c.CoverKey != "" && s.d.Cfg.CDNBaseURL != "" {
 		u := s.d.Cfg.CDNBaseURL + "/" + c.CoverKey
@@ -76,7 +79,7 @@ func (s *Service) PreviewOf(id string, c Card, ratingAvg float64, ratingCount in
 	return p
 }
 
-func round1(v float64) float64 { return float64(int(v*10+0.5)) / 10 }
+func roundToTenth(v float64) float64 { return float64(int(v*10+0.5)) / 10 }
 
 // Cards loads previews for IDs that are in search, in the given order.
 func (s *Service) Cards(ctx context.Context, idList []string) (map[string]Preview, error) {
@@ -119,6 +122,7 @@ type Page struct {
 	NearbyLocalities []*catalog.Place `json:"nearbyLocalities"`
 }
 
+// RentRange is the typical rent of a place, from low to high.
 type RentRange struct {
 	LowPaise  int64 `json:"lowPaise"`
 	HighPaise int64 `json:"highPaise"`
@@ -161,7 +165,7 @@ func (s *Service) ranked(ctx context.Context, q *Query, key string) (snapshot, e
 		}
 		snap := collapse(cands)
 		if b, err := json.Marshal(snap); cache && err == nil {
-			_ = s.d.KV.Set(ctx, key, b, snapshotTTL)
+			_ = s.d.KV.SetCache(ctx, key, b, snapshotTTL)
 		}
 		return snap, nil
 	})
@@ -371,7 +375,7 @@ func (s *Service) typicalRent(ctx context.Context, q *Query) (*RentRange, error)
 		out = &RentRange{LowPaise: roundRupees(*lo), HighPaise: roundRupees(*hi)}
 	}
 	b, _ := json.Marshal(out)
-	_ = s.d.KV.Set(ctx, key, b, time.Hour)
+	_ = s.d.KV.SetCache(ctx, key, b, time.Hour)
 	return out, nil
 }
 
@@ -435,8 +439,9 @@ func (s *Service) snapshotKey(ctx context.Context, q *Query) (string, error) {
 // neither read from nor written to the snapshot cache.
 const noCache = "nocache:"
 
-// ---------------------------------------------------------------- helpers and parse
+// Helpers and parse
 
+// Chip is a quick filter shown under the search box.
 type Chip struct {
 	ID      string          `json:"id"`
 	Label   string          `json:"label"`
@@ -522,7 +527,7 @@ func (s *Service) Helpers(ctx context.Context, cityID string) (map[string]any, e
 	return map[string]any{"quickChips": chips, "popularLocalities": popular, "featured": featured}, nil
 }
 
-// ---------------------------------------------------------------- recent and saved searches
+// Recent and saved searches
 
 // recentSlots bounds the background writes of remember. Each one waits up to
 // two seconds for a database connection; without a bound a busy database
@@ -559,6 +564,7 @@ func (s *Service) remember(ctx context.Context, userID string, q *Query) {
 	}()
 }
 
+// Recent returns the last 10 places the user searched, newest first.
 func (s *Service) Recent(ctx context.Context, userID string) ([]json.RawMessage, error) {
 	rows, err := s.d.Pool.Query(ctx, `SELECT place FROM search.recent_searches WHERE user_id = $1 ORDER BY at DESC LIMIT 10`, userID)
 	if err != nil {
@@ -592,6 +598,7 @@ type SavedQuery struct {
 	Filters  Filters        `json:"filters"`
 }
 
+// SavedList returns the user's saved searches, newest first.
 func (s *Service) SavedList(ctx context.Context, userID string) ([]Saved, error) {
 	rows, err := s.d.Pool.Query(ctx, `SELECT id::text, query, created_at FROM search.saved_searches WHERE user_id = $1 ORDER BY created_at DESC`, userID)
 	if err != nil {
@@ -685,6 +692,7 @@ func (s *Service) Save(ctx context.Context, userID string, raw SavedQuery) (*Sav
 	return sv, err
 }
 
+// DeleteSaved removes one of the user's saved searches.
 func (s *Service) DeleteSaved(ctx context.Context, userID, id string) error {
 	if !ids.Valid(id) {
 		return apperr.New(apperr.NotFound)
@@ -742,8 +750,9 @@ func filterValues(f Filters) map[string][]string {
 	return v
 }
 
-// ---------------------------------------------------------------- HTTP
+// HTTP
 
+// Mount registers the search routes.
 func (s *Service) Mount(r chi.Router) {
 	r.Get("/listings/search", httpx.H(s.handleSearch))
 	r.Get("/listings/search/count", httpx.H(s.handleCount))
@@ -802,8 +811,6 @@ func (s *Service) handleSearch(w http.ResponseWriter, r *http.Request) error {
 	return httpx.OK(w, page)
 }
 
-// handleChallenge lifts a network's scraping block after a passed Turnstile
-// challenge: many people can share one address (ACCESS-04).
 // ZeroResultPlace is a place where searches found nothing (SEARCH-17), for
 // staff to add localities and aliases. No personal data.
 type ZeroResultPlace struct {
@@ -848,6 +855,8 @@ func (s *Service) ZeroResults(ctx context.Context, days int) ([]ZeroResultPlace,
 	return out, rows.Err()
 }
 
+// handleChallenge lifts a network's scraping block after a passed Turnstile
+// challenge: many people can share one address (ACCESS-04).
 func (s *Service) handleChallenge(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
 		Token string `json:"token"`
@@ -984,7 +993,7 @@ func (s *Service) handleDeleteSaved(w http.ResponseWriter, r *http.Request) erro
 	return httpx.NoContent(w)
 }
 
-// ---------------------------------------------------------------- alerts
+// Alerts
 
 // MatchSaved finds saved searches matched by a listing that just went live
 // (ALERT-01). Each saved query is run against just this listing.

@@ -67,38 +67,38 @@ func TestPaymentsWebhooksDuplicatesAndStacking(t *testing.T) {
 
 	// A second, different verified payment for the same order is a genuine
 	// double charge: kept for review and refunded automatically.
-	pay2, _ := e.Pay.Pay(rzpOrder, 11800)
-	ev2 := map[string]any{"event": "payment.captured", "created_at": e.Clock.Now().Unix(), "payload": map[string]any{
-		"payment": map[string]any{"entity": map[string]any{"id": pay2, "order_id": rzpOrder, "amount": 11800, "currency": "INR", "status": "captured"}}}}
-	webhook(t, e, ev2, "evt_2", "")
+	secondPayment, _ := e.Pay.Pay(rzpOrder, 11800)
+	secondEvent := map[string]any{"event": "payment.captured", "created_at": e.Clock.Now().Unix(), "payload": map[string]any{
+		"payment": map[string]any{"entity": map[string]any{"id": secondPayment, "order_id": rzpOrder, "amount": 11800, "currency": "INR", "status": "captured"}}}}
+	webhook(t, e, secondEvent, "evt_2", "")
 	e.RunJobs("billing.duplicateRefund")
 	if len(e.Pay.Refunds) != 1 {
 		t.Fatalf("duplicate payment not refunded: %v", e.Pay.Refunds)
 	}
 	var plans int
 	_ = e.App.D.Pool.QueryRow(context.Background(), `SELECT count(*) FROM billing.entitlements`).Scan(&plans)
-	sub2 := tenant.Do(http.MethodGet, "/me/subscriptions?audience=tenant", nil, "").Must(t, http.StatusOK).Body["entitlement"].(map[string]any)
-	if sub2["endsAt"] != sub["endsAt"] {
+	afterDuplicate := tenant.Do(http.MethodGet, "/me/subscriptions?audience=tenant", nil, "").Must(t, http.StatusOK).Body["entitlement"].(map[string]any)
+	if afterDuplicate["endsAt"] != sub["endsAt"] {
 		t.Fatal("a double charge extended the plan")
 	}
 
 	// Buying while active adds the days after the current end (section 4.1).
 	buy(t, e, tenant, "tenant7")
-	sub3 := tenant.Do(http.MethodGet, "/me/subscriptions?audience=tenant", nil, "").Must(t, http.StatusOK).Body["entitlement"].(map[string]any)
-	end3, _ := time.Parse(time.RFC3339, sub3["endsAt"].(string))
-	if want := firstEnd.AddDate(0, 0, 7); !end3.Equal(want) {
-		t.Fatalf("stacked end %v, want %v", end3, want)
+	stacked := tenant.Do(http.MethodGet, "/me/subscriptions?audience=tenant", nil, "").Must(t, http.StatusOK).Body["entitlement"].(map[string]any)
+	stackedEnd, _ := time.Parse(time.RFC3339, stacked["endsAt"].(string))
+	if want := firstEnd.AddDate(0, 0, 7); !stackedEnd.Equal(want) {
+		t.Fatalf("stacked end %v, want %v", stackedEnd, want)
 	}
 
 	// After the last day, access ends within a minute.
-	e.Advance(end3.Sub(e.Clock.Now()) + time.Second)
+	e.Advance(stackedEnd.Sub(e.Clock.Now()) + time.Second)
 	e.Periodic(billing.ExpireArgs{})
 	// 37 idle days: the device session (30 days from last use) has ended.
 	tenant.Do(http.MethodGet, "/me", nil, "").Must(t, http.StatusUnauthorized)
 	tenant = signIn(t, e, "payal@example.com")
-	sub4 := tenant.Do(http.MethodGet, "/me/subscriptions?audience=tenant", nil, "").Must(t, http.StatusOK).Body["entitlement"].(map[string]any)
-	if sub4["status"] != "ended" {
-		t.Fatalf("expired plan: %v", sub4)
+	expired := tenant.Do(http.MethodGet, "/me/subscriptions?audience=tenant", nil, "").Must(t, http.StatusOK).Body["entitlement"].(map[string]any)
+	if expired["status"] != "ended" {
+		t.Fatalf("expired plan: %v", expired)
 	}
 }
 

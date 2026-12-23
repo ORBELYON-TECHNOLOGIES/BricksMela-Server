@@ -23,6 +23,7 @@ import (
 	"bricksmela/backend/internal/platform/text"
 )
 
+// Service is the identity module: accounts, sign-in and sessions.
 type Service struct {
 	d *core.Deps
 
@@ -36,6 +37,7 @@ type cachedStatus struct {
 	at     time.Time
 }
 
+// New builds the identity module.
 func New(d *core.Deps) *Service { return &Service{d: d, status: map[string]cachedStatus{}} }
 
 func htmlEmail(text string) string { return notify.HTML(text) }
@@ -171,7 +173,7 @@ func (s *Service) RequireActive(ctx context.Context, userID string) error {
 	return nil
 }
 
-// ---------------------------------------------------------------- sessions
+// Sessions
 
 // Tokens is a sign-in result.
 type Tokens struct {
@@ -182,6 +184,9 @@ type Tokens struct {
 // startSession opens a device session inside tx. Signing in on one device
 // more than allowed signs out the oldest (BR-36), with a notice.
 func (s *Service) startSession(ctx context.Context, tx pgx.Tx, userID, role string) (Tokens, error) {
+	if err := sessionsLock(ctx, tx, userID); err != nil {
+		return Tokens{}, err
+	}
 	now := s.d.Now()
 	limit := s.d.S().Int(settings.MaxDevices)
 	rows, err := tx.Query(ctx, `SELECT id FROM identity.sessions
@@ -243,6 +248,10 @@ func (s *Service) revokeSession(ctx context.Context, tx pgx.Tx, sid, reason stri
 
 // RevokeAll signs a user out everywhere, except keep (may be empty).
 func (s *Service) RevokeAll(ctx context.Context, tx pgx.Tx, userID, keep, reason string) error {
+	// After any sign-in that is already under way, so none is missed.
+	if err := sessionsLock(ctx, tx, userID); err != nil {
+		return err
+	}
 	rows, err := tx.Query(ctx, `SELECT id FROM identity.sessions WHERE user_id = $1 AND revoked_at IS NULL AND id <> coalesce(nullif($2, '')::uuid, '00000000-0000-0000-0000-000000000000')`,
 		userID, keep)
 	if err != nil {
@@ -329,7 +338,7 @@ func (s *Service) SignOut(ctx context.Context, p auth.Principal, all bool) error
 	})
 }
 
-// ---------------------------------------------------------------- sign-up and sign-in
+// Sign-up and sign-in
 
 // SignUp is the sign-up form (bm_api SignUpRequest).
 type SignUp struct {
@@ -373,9 +382,43 @@ func (f *SignUp) validate() error {
 
 func (s *Service) blocked(ctx context.Context, q db.Querier, kind, value string) (bool, error) {
 	var n int
-	err := q.QueryRow(ctx, `SELECT count(*) FROM identity.blocked_identities WHERE kind = $1 AND value_hash = $2`,
-		kind, s.d.Cipher.Index(kind, value)).Scan(&n)
+	err := q.QueryRow(ctx, `SELECT count(*) FROM identity.blocked_identities
+		WHERE kind = $1 AND value_hash = $2 AND (blocked_until IS NULL OR blocked_until > $3)`,
+		kind, s.d.Cipher.Index(kind, value), s.d.Now()).Scan(&n)
 	return n > 0, err
+}
+
+// block keeps an account's email and verified numbers from being used for
+// another account: for good (until is nil), or until a time. A block that
+// is already there is never shortened.
+func (s *Service) block(ctx context.Context, tx pgx.Tx, userID, email string, until *time.Time) error {
+	now := s.d.Now()
+	add := func(kind, value string) error {
+		_, err := tx.Exec(ctx, `INSERT INTO identity.blocked_identities AS b (kind, value_hash, user_id, created_at, blocked_until)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (kind, value_hash) DO UPDATE SET user_id = EXCLUDED.user_id, created_at = EXCLUDED.created_at,
+				blocked_until = CASE
+					WHEN b.blocked_until IS NULL OR EXCLUDED.blocked_until IS NULL THEN NULL
+					ELSE greatest(b.blocked_until, EXCLUDED.blocked_until) END`,
+			kind, s.d.Cipher.Index(kind, value), userID, now, until)
+		return err
+	}
+	if err := add("email", email); err != nil {
+		return err
+	}
+	for _, get := range []func(context.Context, db.Querier, string) (string, error){s.VerifiedNumber, s.callingNumber} {
+		number, err := get(ctx, tx, userID)
+		if err != nil {
+			return err
+		}
+		if number == "" {
+			continue
+		}
+		if err := add("phone", number); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Service) emailTaken(ctx context.Context, q db.Querier, email string) (bool, error) {
@@ -412,39 +455,52 @@ func (s *Service) RequestCode(ctx context.Context, purpose string, form SignUp, 
 	default:
 		return apperr.Field("purpose", "Unknown purpose.")
 	}
-	if blocked, err := s.blocked(ctx, s.d.Pool, "email", email); err != nil {
+	blocked, err := s.blocked(ctx, s.d.Pool, "email", email)
+	if err != nil {
 		return err
-	} else if blocked {
-		if purpose == PurposeSignUp {
-			return apperr.New(apperr.EmailInUse)
-		}
-		return nil
 	}
 	taken, err := s.emailTaken(ctx, s.d.Pool, email)
 	if err != nil {
 		return err
 	}
-	switch {
-	case purpose == PurposeSignUp && taken:
-		return apperr.New(apperr.EmailInUse)
-	case purpose != PurposeSignUp && !taken:
-		// Spend the same rate-limit budget, send nothing, say nothing.
-		return s.d.LimitKey(ctx, "otp:email:"+email, s.d.S().Int(settings.RateEmailOTPHour), time.Hour)
+	// A code goes out only where it can be used: for sign-up to an email
+	// without an account, for sign-in and reset to one with an account.
+	// Every other request gets the same answer, spends the same limits and
+	// meets the same wait before the next one, so the answer does not tell
+	// whether the email has an account.
+	if err := s.emailCodeLimits(ctx, email); err != nil {
+		return err
+	}
+	if blocked || taken == (purpose == PurposeSignUp) {
+		// A code nobody is sent. It makes a second request too soon wait as
+		// it would for an email a code went to.
+		if _, err := s.issueCode(ctx, s.d.Pool, purpose, s.emailTarget(email), emailCodeTTL, resendAfter); err != nil {
+			return err
+		}
+		if purpose == PurposeSignUp && taken && !blocked {
+			return s.sendAlreadyRegistered(ctx, email)
+		}
+		return nil
 	}
 	name := form.FullName
 	if purpose != PurposeSignUp {
 		_ = s.d.Pool.QueryRow(ctx, `SELECT full_name FROM identity.users WHERE email = $1 AND status <> 'deleted'`, email).Scan(&name)
 	}
-	return s.limitedSend(ctx, purpose, email, name)
+	return s.sendEmailCode(ctx, purpose, email, name)
 }
 
-// limitedSend applies the email-code limits (section 29.1: 5 per hour per
-// email, 20 per hour per IP) and sends.
-func (s *Service) limitedSend(ctx context.Context, purpose, email, name string) error {
+// emailCodeLimits applies the email-code limits (section 29.1: 5 per hour
+// per email, 20 per hour per IP).
+func (s *Service) emailCodeLimits(ctx context.Context, email string) error {
 	if err := s.d.LimitKey(ctx, "otp:email:"+email, s.d.S().Int(settings.RateEmailOTPHour), time.Hour); err != nil {
 		return err
 	}
-	if err := s.d.LimitPeriod(ctx, "otp:email", 4, time.Hour); err != nil { // 4 x 5 = 20 per IP
+	return s.d.LimitPeriod(ctx, "otp:email", 4, time.Hour) // 4 x 5 = 20 per IP
+}
+
+// limitedSend applies the email-code limits and sends.
+func (s *Service) limitedSend(ctx context.Context, purpose, email, name string) error {
+	if err := s.emailCodeLimits(ctx, email); err != nil {
 		return err
 	}
 	return s.sendEmailCode(ctx, purpose, email, name)
@@ -468,7 +524,7 @@ func (s *Service) CompleteSignUp(ctx context.Context, form SignUp, code string) 
 	}
 	var hash string
 	if form.Password != nil {
-		h, err := secure.HashPassword(*form.Password)
+		h, err := secure.HashPassword(ctx, *form.Password)
 		if err != nil {
 			return nil, Tokens{}, err
 		}
@@ -546,23 +602,49 @@ func (s *Service) SignInWithCode(ctx context.Context, email, code string) (*User
 }
 
 func (s *Service) signIn(ctx context.Context, email string) (*User, Tokens, error) {
-	return s.signInWhere(ctx, "email = $1", email)
+	return s.signInWhere(ctx, "email = $1", email, nil)
 }
 
 // signInID signs in an account found another way (an SMS code to its number).
 func (s *Service) signInID(ctx context.Context, id string) (*User, Tokens, error) {
-	return s.signInWhere(ctx, "id = $1", id)
+	return s.signInWhere(ctx, "id = $1", id, nil)
+}
+
+// sessionsLock makes one account's sign-ins and sign-outs take turns for the
+// rest of the transaction. Two sign-ins at once would each count the same
+// sessions and together go past the device limit; a sign-in at the moment
+// of a password reset, a ban or a deletion would start a session that the
+// sign-out of every device had already missed.
+func sessionsLock(ctx context.Context, tx pgx.Tx, userID string) error {
+	_, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, "sessions:"+userID)
+	return err
 }
 
 // signInWhere starts a session for the account matching cond (a fixed
-// condition with one argument, never user text).
-func (s *Service) signInWhere(ctx context.Context, cond string, arg any) (*User, Tokens, error) {
+// condition with one argument, never user text). password is the stored
+// hash the caller checked a password against, or nil for a sign-in without
+// one: the session is refused if the password has been changed since.
+func (s *Service) signInWhere(ctx context.Context, cond string, arg any, password *string) (*User, Tokens, error) {
 	var user *User
 	var tokens Tokens
 	err := db.Tx(ctx, s.d.Pool, func(tx pgx.Tx) error {
-		var id, role, status string
-		err := tx.QueryRow(ctx, `SELECT id, role, status FROM identity.users WHERE `+cond+` AND status <> 'deleted'`, arg).
-			Scan(&id, &role, &status)
+		var id string
+		err := tx.QueryRow(ctx, `SELECT id FROM identity.users WHERE `+cond+` AND status <> 'deleted'`, arg).Scan(&id)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return apperr.New(apperr.InvalidCode)
+		}
+		if err != nil {
+			return err
+		}
+		// The account is read under the lock: what a reset, a ban or a
+		// deletion committed while this sign-in waited is seen here.
+		if err := sessionsLock(ctx, tx, id); err != nil {
+			return err
+		}
+		var role, status string
+		var hash *string
+		err = tx.QueryRow(ctx, `SELECT role, status, password_hash FROM identity.users WHERE id = $1 AND status <> 'deleted'`, id).
+			Scan(&role, &status, &hash)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return apperr.New(apperr.InvalidCode)
 		}
@@ -571,6 +653,9 @@ func (s *Service) signInWhere(ctx context.Context, cond string, arg any) (*User,
 		}
 		if status == "banned" {
 			return apperr.New(apperr.AccountSuspended)
+		}
+		if password != nil && (hash == nil || *hash != *password) {
+			return apperr.Msg(apperr.Unauthorized, "The email or password is wrong.")
 		}
 		tokens, err = s.startSession(ctx, tx, id, role)
 		if err != nil {
@@ -598,28 +683,45 @@ func (s *Service) SignInWithPassword(ctx context.Context, email, password string
 	if err := s.d.LimitPeriod(ctx, "signin", 30, time.Minute); err != nil {
 		return nil, Tokens{}, err
 	}
-	var hash *string
-	err := s.d.Pool.QueryRow(ctx, `SELECT password_hash FROM identity.users WHERE email = $1 AND status <> 'deleted'`, email).Scan(&hash)
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	// The guess is counted before the password is checked (kv.Guess), so
+	// guesses sent together cannot outrun the limit.
+	limit := s.d.S().Int(settings.RateSignInFails)
+	n, ok, err := s.d.KV.Guess(ctx, "signin:"+email, limit, 15*time.Minute)
+	if err != nil {
 		return nil, Tokens{}, err
+	}
+	if !ok {
+		return nil, Tokens{}, apperr.Retry(apperr.RateLimited, 15*time.Minute)
+	}
+	// Not checked (the server is busy, the request ended, the database did
+	// not answer) is not a wrong password: it is answered as such and the
+	// count is taken back.
+	notChecked := func(err error) (*User, Tokens, error) {
+		_ = s.d.KV.Forgive(context.WithoutCancel(ctx), "signin:"+email)
+		return nil, Tokens{}, err
+	}
+	var hash *string
+	err = s.d.Pool.QueryRow(ctx, `SELECT password_hash FROM identity.users WHERE email = $1 AND status <> 'deleted'`, email).Scan(&hash)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return notChecked(err)
 	}
 	stored := ""
 	if hash != nil {
 		stored = *hash
 	}
-	if !secure.CheckPassword(stored, password) {
-		n, err := s.d.KV.Failures(ctx, "signin:"+email, 15*time.Minute)
-		if err != nil {
-			return nil, Tokens{}, err
-		}
-		if n >= s.d.S().Int(settings.RateSignInFails) {
+	matches, err := secure.CheckPassword(ctx, stored, password)
+	if err != nil {
+		return notChecked(err)
+	}
+	if !matches {
+		if n >= limit {
 			_ = s.d.KV.Lock(ctx, "signin:"+email, 15*time.Minute)
 			_ = s.d.KV.ClearFailures(ctx, "signin:"+email)
 		}
 		return nil, Tokens{}, apperr.Msg(apperr.Unauthorized, "The email or password is wrong.")
 	}
 	_ = s.d.KV.ClearFailures(ctx, "signin:"+email)
-	return s.signIn(ctx, email)
+	return s.signInWhere(ctx, "email = $1", email, &stored)
 }
 
 // ResetPassword sets a new password with a reset code and signs out every
@@ -635,7 +737,7 @@ func (s *Service) ResetPassword(ctx context.Context, email, code, password strin
 	if err := s.checkCode(ctx, PurposeReset, s.emailTarget(email), code, emailCodeAttempts); err != nil {
 		return err
 	}
-	hash, err := secure.HashPassword(password)
+	hash, err := secure.HashPassword(ctx, password)
 	if err != nil {
 		return err
 	}
@@ -677,7 +779,7 @@ func (s *Service) Google(ctx context.Context, idToken string, form *SignUp) (*Us
 	}
 	var userID string
 	err = s.d.Pool.QueryRow(ctx, `SELECT id FROM identity.users WHERE (google_sub = $1 OR email = $2) AND status <> 'deleted'
-		ORDER BY (google_sub = $1) DESC LIMIT 1`, id.Subject, email).Scan(&userID)
+		ORDER BY (google_sub IS NOT DISTINCT FROM $1) DESC LIMIT 1`, id.Subject, email).Scan(&userID)
 	switch {
 	case err == nil:
 		if _, err := s.d.Pool.Exec(ctx, `UPDATE identity.users SET google_sub = $2, updated_at = $3 WHERE id = $1 AND google_sub IS NULL`,
@@ -704,7 +806,7 @@ func (s *Service) Google(ctx context.Context, idToken string, form *SignUp) (*Us
 	return s.createAccount(ctx, *form, "", id.Subject)
 }
 
-// ---------------------------------------------------------------- passwords
+// Passwords
 
 // checkPassword applies AUTH-02: 8 to 64 characters, not a listed common or
 // breached password, and not the email itself.

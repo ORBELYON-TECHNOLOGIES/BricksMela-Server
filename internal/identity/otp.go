@@ -128,6 +128,26 @@ func (s *Service) sendEmailCode(ctx context.Context, purpose, email, name string
 	return err
 }
 
+// sendAlreadyRegistered answers a sign-up for an email that has an account.
+// The request is answered like any other sign-up, and the owner of the
+// email is told here what to do.
+func (s *Service) sendAlreadyRegistered(ctx context.Context, email string) error {
+	var name string
+	_ = s.d.Pool.QueryRow(ctx, `SELECT full_name FROM identity.users WHERE email = $1 AND status <> 'deleted'`, email).Scan(&name)
+	text := fmt.Sprintf("Hello %s,\n\nSomeone tried to create a BricksMela account with this email. You already have an account: sign in with this email, or choose Forgot password if you do not remember it.\n\nIf this was not you, you can ignore this email. Nobody can sign in without a code sent to this address or your password.",
+		greetingName(name))
+	sendCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 8*time.Second)
+	defer cancel()
+	err := s.d.Mail.Send(sendCtx, messaging.Email{To: email, ToName: name, Subject: "You already have a BricksMela account", Text: text, HTML: htmlEmail(text)})
+	if errors.Is(err, messaging.ErrNotConfigured) {
+		return apperr.New(apperr.Unavailable)
+	}
+	if errors.Is(err, messaging.ErrInvalidRecipient) {
+		return apperr.Field("email", "We could not send a code to this email.")
+	}
+	return err
+}
+
 func emailCodeCopy(purpose string) (string, string) {
 	switch purpose {
 	case PurposeSignUp:

@@ -58,17 +58,20 @@ const (
 // confirmed recently).
 func InSearch(status string) bool { return status == Live || status == LiveNotConfirmed }
 
-// HasRoomOptions: a PG or hostel is one listing with room options (BR-02).
+// HasRoomOptions reports whether the category is a PG or a hostel, which is
+// one listing with room options (BR-02).
 func HasRoomOptions(category string) bool { return category == "pg" || category == "hostel" }
 
-// SharedHousing: food and gender questions apply.
+// SharedHousing reports whether the food and gender questions apply.
 func SharedHousing(category string) bool { return HasRoomOptions(category) || category == "roommate" }
 
+// GPS is a position in decimal degrees.
 type GPS struct {
 	Lat float64 `json:"lat"`
 	Lng float64 `json:"lng"`
 }
 
+// Address is where the property is, as the publisher gave it.
 type Address struct {
 	FullAddress     string `json:"fullAddress"`
 	Pincode         string `json:"pincode"`
@@ -85,6 +88,8 @@ type Address struct {
 	GPS             *GPS   `json:"gps,omitempty"`
 }
 
+// NearbyPlace is a place near the property and its distance band (one of
+// DistanceBands).
 type NearbyPlace struct {
 	Name     string `json:"name"`
 	Category string `json:"category"`
@@ -94,6 +99,7 @@ type NearbyPlace struct {
 	PlaceID string `json:"placeId,omitempty"`
 }
 
+// Photo is one photo of a listing.
 type Photo struct {
 	ID           string  `json:"id"`
 	Label        string  `json:"label"`
@@ -106,6 +112,7 @@ type Photo struct {
 	Bytes    int     `json:"bytes,omitempty"`
 }
 
+// Specs are the property's layout and measurements.
 type Specs struct {
 	BHK              *string `json:"bhk"`
 	LivingRooms      *int    `json:"livingRooms"`
@@ -118,6 +125,8 @@ type Specs struct {
 	Facing           string  `json:"facing"`
 }
 
+// RoomOption is one kind of room in a PG or hostel, with its own rent and
+// deposit (BR-02).
 type RoomOption struct {
 	ID               string  `json:"id"`
 	Sharing          *string `json:"sharing"`
@@ -130,11 +139,12 @@ type RoomOption struct {
 	StudyTable       bool    `json:"studyTable"`
 }
 
-// Complete: sharing type, rent and deposit are all set.
+// Complete reports whether sharing type, rent and deposit are all set.
 func (o RoomOption) Complete() bool {
 	return o.Sharing != nil && o.RentPaise != nil && o.DepositPaise != nil
 }
 
+// Food is whether meals are offered, which ones, and what they cost extra.
 type Food struct {
 	Availability   *string  `json:"availability"`
 	Meals          []string `json:"meals"`
@@ -142,6 +152,7 @@ type Food struct {
 	ExtraCostPaise *int64   `json:"extraCostPaise"`
 }
 
+// Rent is the monthly rent and every other charge the tenant pays.
 type Rent struct {
 	RentPaise           *int64 `json:"rentPaise"`
 	DepositPaise        *int64 `json:"depositPaise"`
@@ -159,6 +170,7 @@ type Rent struct {
 	BrokerageNote       string `json:"brokerageNote"`
 }
 
+// Rules are the house rules: who may stay and what is allowed.
 type Rules struct {
 	WhoCanStay       []string `json:"whoCanStay"`
 	Gender           *string  `json:"gender"`
@@ -173,6 +185,7 @@ type Rules struct {
 	OtherRules       string   `json:"otherRules"`
 }
 
+// Gate is when the gate is open.
 type Gate struct {
 	Access24h       *bool  `json:"access24h"`
 	OpensAtMinutes  *int   `json:"opensAtMinutes"`
@@ -180,7 +193,8 @@ type Gate struct {
 	Notes           string `json:"notes"`
 }
 
-// Answered: 24-hour access yes, or no with both times (required for every type).
+// Answered reports whether the gate question is answered: 24-hour access
+// yes, or no with both times (required for every type).
 func (g Gate) Answered() bool {
 	if g.Access24h == nil {
 		return false
@@ -188,6 +202,7 @@ func (g Gate) Answered() bool {
 	return *g.Access24h || (g.OpensAtMinutes != nil && g.ClosesAtMinutes != nil)
 }
 
+// Terms are the availability date, the agreement terms and the hours to call.
 type Terms struct {
 	AvailableFrom   *time.Time `json:"availableFrom"`
 	AgreementMonths *int       `json:"agreementMonths"`

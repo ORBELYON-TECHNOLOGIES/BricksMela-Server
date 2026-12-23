@@ -49,6 +49,7 @@ type CostMonth struct {
 	Payments map[string]PaymentTotal `json:"payments"`
 }
 
+// PaymentTotal is the amount and the number of successful payments.
 type PaymentTotal struct {
 	AmountPaise int64 `json:"amountPaise"`
 	Count       int64 `json:"count"`
@@ -185,7 +186,7 @@ func (h *Handlers) handleSaveCost(w http.ResponseWriter, r *http.Request) error 
 		return apperr.Field("note", "At most 200 characters.")
 	}
 	target := "cost:" + month.Format("2006-01") + ":" + item
-	err = h.write(r.Context(), "settings", "edit", "-", func(tx pgx.Tx, st *Staff) error {
+	err = h.write(r.Context(), "settings", "edit", func(tx pgx.Tx, st *Staff) error {
 		var before *int64
 		err := tx.QueryRow(ctx(r), `SELECT amount_paise FROM admin.monthly_costs WHERE month = $1 AND item = $2`, month, item).Scan(&before)
 		if err != nil && !errors.Is(err, pgx.ErrNoRows) {

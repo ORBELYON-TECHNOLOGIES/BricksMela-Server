@@ -25,6 +25,7 @@ import (
 
 	"bricksmela/backend/internal/platform/apperr"
 	"bricksmela/backend/internal/platform/db"
+	"bricksmela/backend/internal/platform/secure"
 )
 
 // Handler is an http.HandlerFunc that returns its error instead of writing it.
@@ -67,6 +68,11 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 			// temporary, so the app is told to retry shortly.
 			slog.WarnContext(r.Context(), "database connection lost", "err", err, "path", r.URL.Path, "requestId", RequestID(r.Context()))
 			e = apperr.Retry(apperr.Unavailable, time.Second)
+		case errors.Is(err, secure.ErrBusy):
+			// More sign-ins at once than the password hasher takes: the
+			// app is told to try again shortly.
+			slog.WarnContext(r.Context(), "password hashing at capacity", "path", r.URL.Path, "requestId", RequestID(r.Context()))
+			e = apperr.Retry(apperr.Unavailable, 2*time.Second)
 		case errors.Is(err, context.DeadlineExceeded):
 			slog.ErrorContext(r.Context(), "request failed", "err", err, "path", r.URL.Path, "requestId", RequestID(r.Context()))
 			e = apperr.New(apperr.Unavailable)

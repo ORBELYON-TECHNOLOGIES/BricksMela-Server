@@ -29,6 +29,8 @@ import (
 	"bricksmela/backend/internal/search"
 )
 
+// Service is the engagement module: listing details, Show number, Tag, leads,
+// reviews, reports and the dashboards.
 type Service struct {
 	d        *core.Deps
 	ids      *identity.Service
@@ -37,6 +39,8 @@ type Service struct {
 	search   *search.Service
 }
 
+// New builds the engagement module and registers what it does when an
+// account is closed.
 func New(d *core.Deps, ident *identity.Service, ent *billing.Entitlements, listings *listing.Service, srch *search.Service) *Service {
 	s := &Service{d: d, ids: ident, ent: ent, listings: listings, search: srch}
 	ident.OnClose(s.closeAccount)
@@ -192,7 +196,11 @@ func (s *Service) details(ctx context.Context, q db.Querier, l *listing.Listing,
 	}
 	c := l.Content
 	c.Photos = append([]domain.Photo(nil), l.Content.Photos...)
-	if err := s.listings.SignPhotos(ctx, q, l.ID, c.Photos); err != nil {
+	if own {
+		if err := s.listings.SignPhotos(ctx, q, l.ID, c.Photos); err != nil {
+			return nil, err
+		}
+	} else if c.Photos, err = s.listings.PublicPhotos(ctx, q, l.ID, c.Photos); err != nil {
 		return nil, err
 	}
 	if !c.Address.ShowFullAddress && !own {
@@ -358,7 +366,7 @@ func (s *Service) rememberView(ctx context.Context, userID, listingID string) {
 	}()
 }
 
-// ---------------------------------------------------------------- Show number
+// Show number
 
 // RevealNumber shows the publisher's verified number to a tenant with an
 // active plan, counted for fair use and owner analytics (ACCESS-03/04).
@@ -420,7 +428,7 @@ func (s *Service) RevealNumber(ctx context.Context, p auth.Principal, listingID 
 		"bestTimeToCall": l.Content.Terms.CallWindow, "tapsLeftToday": limit - used}, nil
 }
 
-// ---------------------------------------------------------------- favourites, compare, recently viewed
+// Favourites, compare, recently viewed
 
 func (s *Service) requireTenant(ctx context.Context) (auth.Principal, error) {
 	p, err := auth.Require(ctx)

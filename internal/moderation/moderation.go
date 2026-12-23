@@ -28,6 +28,8 @@ import (
 	"bricksmela/backend/internal/search"
 )
 
+// Service is the moderation module: the automatic checks, the queue and the
+// staff decisions.
 type Service struct {
 	d        *core.Deps
 	listings *listing.Service
@@ -37,6 +39,8 @@ type Service struct {
 	RefundCheck func(ctx context.Context, tx pgx.Tx, publisherID string) error
 }
 
+// New builds the moderation module and makes it the reviewer of submitted
+// listings.
 func New(d *core.Deps, listings *listing.Service, loc *catalog.Locations) *Service {
 	s := &Service{d: d, listings: listings, loc: loc}
 	listings.Reviewer = s
@@ -68,7 +72,11 @@ func (s *Service) Enqueue(ctx context.Context, tx pgx.Tx, l *listing.Listing) er
 	if err != nil {
 		return err
 	}
-	if auto && len(flags) == 0 {
+	held, err := s.documentsRequested(ctx, tx, l.ID)
+	if err != nil {
+		return err
+	}
+	if auto && len(flags) == 0 && !held {
 		t := now.Add(time.Duration(st.Int(settings.AutoLiveMinutes)) * time.Minute)
 		autoAt = &t
 	}
@@ -82,6 +90,19 @@ func (s *Service) Enqueue(ctx context.Context, tx pgx.Tx, l *listing.Listing) er
 		return s.d.Jobs.InsertTx(ctx, tx, AutoLiveArgs{ListingID: l.ID}, &river.InsertOpts{ScheduledAt: *autoAt})
 	}
 	return nil
+}
+
+// documentsRequested reports that a moderator asked the publisher for
+// documents and no decision has been made since. Such a listing waits for a
+// moderator: it never goes live by itself, whatever the publisher changes
+// or uploads in the meantime.
+func (s *Service) documentsRequested(ctx context.Context, tx pgx.Tx, listingID string) (bool, error) {
+	var last string
+	err := tx.QueryRow(ctx, `SELECT decision FROM moderation.decisions WHERE listing_id = $1 ORDER BY at DESC LIMIT 1`, listingID).Scan(&last)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return last == "askDocuments", err
 }
 
 // autoLiveAllowed applies the go-live mode (section 6.4): auto-live for
@@ -111,12 +132,16 @@ func (s *Service) Recheck(ctx context.Context, tx pgx.Tx, l *listing.Listing) er
 	if err != nil {
 		return err
 	}
+	held, err := s.documentsRequested(ctx, tx, l.ID)
+	if err != nil {
+		return err
+	}
 	// The auto-live wait still counts from submission (never before now).
 	var at *time.Time
 	err = tx.QueryRow(ctx, `UPDATE moderation.queue SET flags = $2,
 			auto_live_at = CASE WHEN $3 THEN greatest(submitted_at + make_interval(mins => $4), $5::timestamptz) END
 		WHERE listing_id = $1 AND claimed_by IS NULL RETURNING auto_live_at`,
-		l.ID, flags, auto && len(flags) == 0, s.d.S().Int(settings.AutoLiveMinutes), s.d.Now()).Scan(&at)
+		l.ID, flags, auto && len(flags) == 0 && !held, s.d.S().Int(settings.AutoLiveMinutes), s.d.Now()).Scan(&at)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}
@@ -132,10 +157,11 @@ func (s *Service) Dequeue(ctx context.Context, tx pgx.Tx, listingID string) erro
 	return err
 }
 
-// Checks returns the automatic flags for a listing (section 6.5).
-func (s *Service) Checks(ctx context.Context, q db.Querier, l *listing.Listing) ([]string, error) {
+// TextFlags are the automatic flags that the listing's words alone raise: a
+// blocked phrase, or contact details typed into a short field. A publisher's
+// edit to a published listing is held to them too (listing.Service.Save).
+func (s *Service) TextFlags(ctx context.Context, q db.Querier, c *domain.Content) ([]string, error) {
 	flags := []string{}
-	c := &l.Content
 	blocked, err := words(ctx, q, "blocked")
 	if err != nil {
 		return nil, err
@@ -150,6 +176,16 @@ func (s *Service) Checks(ctx context.Context, q db.Querier, l *listing.Listing) 
 	short := strings.Join(append([]string{c.Name, c.Keyword, c.Address.FullAddress, c.Address.Landmark, c.Address.Street}, c.Aliases...), " \n ")
 	if text.HasContact(short) {
 		flags = append(flags, "contactInText")
+	}
+	return flags, nil
+}
+
+// Checks returns the automatic flags for a listing (section 6.5).
+func (s *Service) Checks(ctx context.Context, q db.Querier, l *listing.Listing) ([]string, error) {
+	c := &l.Content
+	flags, err := s.TextFlags(ctx, q, c)
+	if err != nil {
+		return nil, err
 	}
 	var status string
 	if err := q.QueryRow(ctx, `SELECT status FROM identity.users WHERE id = $1`, l.PublisherID).Scan(&status); err != nil {
@@ -258,8 +294,12 @@ func (w *AutoLiveWorker) Work(ctx context.Context, job *river.Job[AutoLiveArgs])
 		if err != nil || l.Status != domain.PendingReview {
 			return nil
 		}
-		// The mode may have changed during the wait.
+		// The mode may have changed during the wait, and a moderator may
+		// have asked for documents.
 		if auto, err := s.autoLiveAllowed(ctx, tx, l.PublisherID); err != nil || !auto {
+			return err
+		}
+		if held, err := s.documentsRequested(ctx, tx, l.ID); err != nil || held {
 			return err
 		}
 		// The checks run again: the world may have changed in the wait.
@@ -281,7 +321,7 @@ func (w *AutoLiveWorker) Work(ctx context.Context, job *river.Job[AutoLiveArgs])
 	return err
 }
 
-// ---------------------------------------------------------------- staff decisions
+// Staff decisions
 
 // Decisions (bm admin ModerationDecision); all but approve need a reason code.
 var Decisions = []string{"approve", "requestChanges", "reject", "askDocuments", "suspend", "banPublisher"}
@@ -319,6 +359,13 @@ func (s *Service) Decide(ctx context.Context, tx pgx.Tx, staffID, listingID, dec
 	case "approve":
 		if l.Status != domain.PendingReview {
 			return apperr.Msg(apperr.Conflict, "Only a listing waiting for review can be approved.")
+		}
+		// The moderator has seen the photos (the case shows the flagged and
+		// the unchecked ones): the approval is their check. Tenants are
+		// shown only photos that passed one.
+		if _, err := tx.Exec(ctx, `UPDATE media.photos SET safety_status = 'ok', updated_at = $2
+			WHERE listing_id = $1 AND state = 'ready' AND safety_status <> 'ok'`, l.ID, s.d.Now()); err != nil {
+			return err
 		}
 		err = s.listings.Transition(ctx, tx, ch, l, domain.Live, "staff", "")
 	case "requestChanges":

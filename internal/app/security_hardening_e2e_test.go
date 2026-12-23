@@ -15,7 +15,7 @@ import (
 
 // TestStaffCannotGrantMoreThanTheyHold covers section 3.4 (least privilege):
 // an Admin who manages staff can pass on the permissions they hold, never
-// more - not to their own account and not to a new or another one.
+// more: not to their own account and not to a new or another one.
 func TestStaffCannotGrantMoreThanTheyHold(t *testing.T) {
 	e := apptest.New(t)
 	ctx := context.Background()

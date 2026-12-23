@@ -39,7 +39,7 @@ SWAP_SIZE="${SWAP_SIZE:-4G}"
 SSHD_CONF=/etc/ssh/sshd_config.d/00-bricksmela.conf
 OPS_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# ---- The files this script writes ------------------------------------------
+# The files this script writes
 
 # sshd settings. "open": root may still log in with a key, so nobody is
 # locked out before the admin user works. "locked": root is refused, except
@@ -122,7 +122,7 @@ render_sudoers() {
   echo "$ADMIN_USER ALL=(root) NOPASSWD: /usr/local/sbin/bm-verify \"\""
 }
 
-# ---- Phases ----------------------------------------------------------------
+# Phases
 
 need_root() {
   [[ $EUID -eq 0 ]] || { echo "run this phase as root" >&2; exit 1; }
@@ -190,7 +190,10 @@ phase_admin() {
 
 phase_lock_root() {
   need_root
-  if ! journalctl -u ssh --no-pager | grep -q "Accepted publickey for $ADMIN_USER "; then
+  # grep reads the whole journal (no -q): stopping at the first match would
+  # end journalctl with a broken pipe, which "pipefail" counts as a failure
+  # and this check would then read as "never logged in".
+  if ! journalctl -u ssh --no-pager | grep "Accepted publickey for $ADMIN_USER " > /dev/null; then
     echo "$ADMIN_USER has not logged in with its key yet: root stays open" >&2
     exit 1
   fi

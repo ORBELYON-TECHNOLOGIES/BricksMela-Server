@@ -24,7 +24,7 @@ apps make is served.
   table says so.
 - **Response headers.** `X-Request-Id` on every response; `Server-Timing: app;dur=<ms>`, the
   time the server spent; `Retry-After` (seconds) when the answer is "wait and try again".
-- **Errors.** One format: `{"error":{"code":"…","message":"…","requestId":"…","fields":{…}}}`.
+- **Errors.** One format: `{"error":{"code":"...","message":"...","requestId":"...","fields":{...}}}`.
   `fields` is present only for errors about named fields. Codes are listed below.
 - **Idempotency-Key.** 16 to 128 visible ASCII characters. A route marked "required" answers
   400 `BAD_REQUEST` without it. Creating an order (`POST /v1/orders`), tagging a listing

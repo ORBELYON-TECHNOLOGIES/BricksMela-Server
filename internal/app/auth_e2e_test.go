@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"bricksmela/backend/internal/apptest"
 )
@@ -42,11 +43,21 @@ func TestSignUpSignInAndSessions(t *testing.T) {
 		t.Fatalf("me flags: %s", me.Raw)
 	}
 
-	// The same email cannot sign up again (one email = one account).
-	again := e.Client("/v1").Do(http.MethodPost, "/auth/email/otp", map[string]any{"purpose": "signUp", "role": "owner",
-		"email": "asha.kumar@example.com", "fullName": "Asha K", "ageConfirmed": true, "termsAccepted": true}, apptest.Key())
-	if again.Status != http.StatusConflict || again.Code() != "EMAIL_IN_USE" {
-		t.Fatalf("duplicate sign-up: %d %s", again.Status, again.Raw)
+	// The same email cannot sign up again (one email = one account). The
+	// request is answered like any other, and the owner of the email is
+	// told by email that the account exists; no code is sent.
+	e.Advance(61 * time.Second)
+	before := e.Mail.Code("asha.kumar@example.com")
+	second := map[string]any{"role": "owner", "email": "asha.kumar@example.com", "fullName": "Asha K", "ageConfirmed": true, "termsAccepted": true}
+	second["purpose"] = "signUp"
+	e.Client("/v1").Do(http.MethodPost, "/auth/email/otp", second, apptest.Key()).Must(t, http.StatusNoContent)
+	if e.Mail.Count("You already have a BricksMela account") != 1 || e.Mail.Code("asha.kumar@example.com") != before {
+		t.Fatal("a second sign-up for the email: the owner was not told, or a code was sent")
+	}
+	delete(second, "purpose")
+	second["code"] = before
+	if r := e.Client("/v1").Do(http.MethodPost, "/auth/email/verify", second, ""); r.Code() != "INVALID_CODE" {
+		t.Fatalf("a second account for the email: %d %s", r.Status, r.Raw)
 	}
 
 	// Refresh rotates; presenting the old token again revokes the session.

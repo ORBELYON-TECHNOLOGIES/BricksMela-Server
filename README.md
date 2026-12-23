@@ -160,14 +160,21 @@ Deploy (Stage A, one VPS): everything on the server is one command, `bm`
 (`deploy/bm`; `bm help` lists the tasks).
 
 ```bash
-bm update          # the latest code from GitHub
-bm build 1.0.1     # the images of that version
-bm deploy 1.0.1    # into service, without downtime
+bm release         # the newest code: fetched, built and put into service
 bm status
 ```
 
 The first setup of a server is in `deploy/OPERATIONS.md`, section 1;
 `deploy/SERVER.md` is the map of the server and of the commands.
+
+## Version
+
+This code is version 1.0.0. The `VERSION` file is the only place the number
+is written: the programs are built with it (`version.go`) and report it in
+their logs and as `bm_build_info` on `/metrics`, and `bm release` names the
+images after it. The number stays 1.0.0 until that version is public. After
+that, the commit that fixes something also raises it (1.0.1, then 1.0.2);
+`deploy/OPERATIONS.md`, section 2, has the steps.
 
 ## Before launch (needs the owner's accounts or decisions)
 

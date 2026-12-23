@@ -262,7 +262,11 @@ func TestMoveToRazorpay(t *testing.T) {
 	cashfreeOrders := len(e.Cashfree.Orders)
 
 	// New payments go to Razorpay; Razorpay auto-renew needs its plan set up.
-	o := order(t, tenant, "tenant7", false, current).Must(t, http.StatusOK)
+	// Another buyer makes the purchase: a one-time plan bought by the first
+	// buyer would end their Cashfree mandate (the last purchase decides).
+	other := signUp(t, e, "tenant", "mira@example.com", "Mira Das")
+	verifyWhatsApp(t, e, other, "9830033333")
+	o := order(t, other, "tenant7", false, current).Must(t, http.StatusOK)
 	if o.Body["gateway"] != "razorpay" || checkout(t, o)["publicKey"] == nil || len(e.Cashfree.Orders) != cashfreeOrders {
 		t.Fatalf("after the move: %s", o.Raw)
 	}
@@ -272,10 +276,10 @@ func TestMoveToRazorpay(t *testing.T) {
 	// A forged Razorpay proof is refused; the real one settles the order.
 	oid := o.Body["id"].(string)
 	payID, sig := e.Pay.Pay(checkout(t, o)["orderRef"].(string), orderTotal(t, e, oid))
-	if r := tenant.Do(http.MethodPost, "/orders/"+oid+"/confirm", map[string]any{"paymentId": payID, "signature": "forged"}, "f-"+oid); r.Code() != "VALIDATION_ERROR" {
+	if r := other.Do(http.MethodPost, "/orders/"+oid+"/confirm", map[string]any{"paymentId": payID, "signature": "forged"}, "f-"+oid); r.Code() != "VALIDATION_ERROR" {
 		t.Fatalf("forged proof: %s", r.Raw)
 	}
-	if r := tenant.Do(http.MethodPost, "/orders/"+oid+"/confirm", map[string]any{"paymentId": payID, "signature": sig}, "ok-"+oid).Must(t, http.StatusOK); r.Body["state"] != "success" {
+	if r := other.Do(http.MethodPost, "/orders/"+oid+"/confirm", map[string]any{"paymentId": payID, "signature": sig}, "ok-"+oid).Must(t, http.StatusOK); r.Body["state"] != "success" {
 		t.Fatalf("Razorpay payment: %s", r.Raw)
 	}
 
@@ -291,9 +295,9 @@ func TestMoveToRazorpay(t *testing.T) {
 	if renewals != 1 {
 		t.Fatal("a Cashfree renewal after the move was not recorded")
 	}
-	var payID1 string
-	_ = e.App.D.Pool.QueryRow(ctx, `SELECT provider_payment_id FROM billing.payments WHERE order_id = $1`, paid.Body["id"]).Scan(&payID1)
-	e.Periodic(billing.DuplicateRefundArgs{OrderID: paid.Body["id"].(string), PaymentID: payID1, Provider: "cashfree", AmountPaise: 11800})
+	var cashfreePaymentID string
+	_ = e.App.D.Pool.QueryRow(ctx, `SELECT provider_payment_id FROM billing.payments WHERE order_id = $1`, paid.Body["id"]).Scan(&cashfreePaymentID)
+	e.Periodic(billing.DuplicateRefundArgs{OrderID: paid.Body["id"].(string), PaymentID: cashfreePaymentID, Provider: "cashfree", AmountPaise: 11800})
 	if e.Cashfree.Refunds() != 1 || len(e.Pay.Refunds) != 0 {
 		t.Fatalf("refund of a Cashfree payment: Cashfree %d, Razorpay %v", e.Cashfree.Refunds(), e.Pay.Refunds)
 	}
@@ -394,10 +398,10 @@ func TestPaidAfterFailedAttempt(t *testing.T) {
 		t.Fatalf("paid on the second try: %s", r.Raw)
 	}
 	// The app never confirmed: reconciliation finds the payment.
-	id2 := failThenPay()
+	secondOrder := failThenPay()
 	e.Advance(3 * time.Minute)
 	e.Periodic(billing.ReconcileArgs{})
-	if s := orderState(t, e, id2); s != "success" {
+	if s := orderState(t, e, secondOrder); s != "success" {
 		t.Fatalf("reconciled: %s", s)
 	}
 }
@@ -445,5 +449,47 @@ func TestInvoiceOnWhatsApp(t *testing.T) {
 	e.RunJobs()
 	if sent() != 1 || e.Mail.Count("tax invoice") != 2 {
 		t.Fatalf("after switching off: whatsapp %d, invoice emails %d", sent(), e.Mail.Count("tax invoice"))
+	}
+}
+
+// TestRenewalDebitFollowsARunningPlan covers a buyer who turns on auto-renew
+// by buying a plan while days of an earlier purchase are left. The new days
+// are added after the running plan, so the first renewal is debited on the
+// last day of the whole period.
+//
+// Before, the debit was set one plan length after the purchase: this buyer
+// was debited for the renewal 30 days before the plan ran out, every period.
+func TestRenewalDebitFollowsARunningPlan(t *testing.T) {
+	e := apptest.New(t)
+	tenant := signUp(t, e, "tenant", "tara@example.com", "Tara Sen")
+	verifyWhatsApp(t, e, tenant, "9830011111")
+	first := order(t, tenant, "tenant30", false, []string{"cashfree"}).Must(t, http.StatusOK).Body["id"].(string)
+	e.Cashfree.Pay(first)
+	if s := confirmOrder(t, tenant, first); s != "success" {
+		t.Fatalf("first purchase: %s", s)
+	}
+	o := order(t, tenant, "tenant30", true, []string{"cashfree"}).Must(t, http.StatusOK)
+	sub, _ := checkout(t, o)["subscriptionRef"].(string)
+	debit, err := time.Parse(time.RFC3339, e.Cashfree.Subscriptions[sub]["subscription_first_charge_time"].(string))
+	if err != nil || !debit.Equal(e.Clock.Now().AddDate(0, 0, 60)) {
+		t.Fatalf("first renewal debit at %s (%v), want 60 days from now, on the last day of both periods", debit, err)
+	}
+}
+
+// TestAutoRenewOrderNeedsTheGateway covers an auto-renew purchase while the
+// payment gateway cannot open the mandate: the buyer is told to try again
+// and gets no checkout.
+func TestAutoRenewOrderNeedsTheGateway(t *testing.T) {
+	e := apptest.New(t)
+	tenant := signUp(t, e, "tenant", "tara@example.com", "Tara Sen")
+	verifyWhatsApp(t, e, tenant, "9830011111")
+	e.Cashfree.Down = true
+	if r := order(t, tenant, "tenant30", true, []string{"cashfree"}); r.Status < 500 {
+		t.Fatalf("an auto-renew order during a gateway outage: %d %s", r.Status, r.Raw)
+	}
+	e.Cashfree.Down = false
+	o := order(t, tenant, "tenant30", true, []string{"cashfree"}).Must(t, http.StatusOK)
+	if sub, _ := checkout(t, o)["subscriptionRef"].(string); sub == "" {
+		t.Fatalf("no mandate once the gateway is back: %s", o.Raw)
 	}
 }

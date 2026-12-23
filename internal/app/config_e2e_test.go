@@ -22,12 +22,16 @@ func TestAppConfigAndCatalog(t *testing.T) {
 	if cfg.Body["forceUpdate"] != false || cfg.Body["supportEmail"] == nil {
 		t.Fatalf("config: %s", cfg.Raw)
 	}
-	e.Set(settings.MinAppVersion, "1.2.0")
+	// The answer differs by client version: no shared cache may keep it.
+	if cc := cfg.Header.Get("Cache-Control"); cc != "private, max-age=60" {
+		t.Fatalf("config cache header: %q", cc)
+	}
+	e.Set(settings.MinAppVersion, "1.0.1")
 	if r := web.Do(http.MethodGet, "/config", nil, "").Must(t, http.StatusOK); r.Body["forceUpdate"] != false {
 		t.Fatalf("forced without the switch: %s", r.Raw)
 	}
 	e.Set(settings.ForceUpdate, true)
-	if r := web.Do(http.MethodGet, "/config", nil, "").Must(t, http.StatusOK); r.Body["forceUpdate"] != true || r.Body["minAppVersion"] != "1.2.0" {
+	if r := web.Do(http.MethodGet, "/config", nil, "").Must(t, http.StatusOK); r.Body["forceUpdate"] != true || r.Body["minAppVersion"] != "1.0.1" {
 		t.Fatalf("old client not forced: %s", r.Raw)
 	}
 	e.Set(settings.MinAppVersion, "1.0.0")

@@ -108,17 +108,17 @@ func (t *Tokens) Verify(raw, audience string) (Principal, error) {
 	if err != nil {
 		return Principal{}, errors.New("auth: invalid token")
 	}
-	sub, err1 := tok.GetSubject()
-	sid, err2 := tok.GetString("sid")
-	role, err3 := tok.GetString("role")
-	if err1 != nil || err2 != nil || err3 != nil || sub == "" || sid == "" {
+	sub, subErr := tok.GetSubject()
+	sid, sidErr := tok.GetString("sid")
+	role, roleErr := tok.GetString("role")
+	if subErr != nil || sidErr != nil || roleErr != nil || sub == "" || sid == "" {
 		return Principal{}, errors.New("auth: incomplete token")
 	}
 	p := Principal{UserID: sub, SessionID: sid, Role: role, Audience: audience}
-	expires, err1 := tok.GetExpiration()
-	notBefore, err2 := tok.GetNotBefore()
-	issued, err3 := tok.GetIssuedAt()
-	if err1 == nil && err2 == nil && err3 == nil {
+	expires, expiresErr := tok.GetExpiration()
+	notBefore, notBeforeErr := tok.GetNotBefore()
+	issued, issuedErr := tok.GetIssuedAt()
+	if expiresErr == nil && notBeforeErr == nil && issuedErr == nil {
 		if issued.After(notBefore) {
 			notBefore = issued
 		}

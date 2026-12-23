@@ -138,11 +138,16 @@ func (s *Service) completeKYC(ctx context.Context, requestID string) error {
 	if err := s.d.KYC.Revoke(context.WithoutCancel(ctx), requestID); err != nil {
 		slog.WarnContext(ctx, "kyc revoke failed", "err", err)
 	}
-	status := "verified"
-	if !text.NameMatches(who.Name, fullName) {
-		status = "nameMismatch"
-	}
 	return db.Tx(ctx, s.d.Pool, func(tx pgx.Tx) error {
+		// The name is read again with the account locked: a name change
+		// made while the ID was being read is compared, not missed.
+		if err := tx.QueryRow(ctx, `SELECT full_name FROM identity.users WHERE id = $1 FOR UPDATE`, userID).Scan(&fullName); err != nil {
+			return err
+		}
+		status := "verified"
+		if !text.NameMatches(who.Name, fullName) {
+			status = "nameMismatch"
+		}
 		tag, err := tx.Exec(ctx, `UPDATE identity.kyc SET status = $3, verified_at = CASE WHEN $3 = 'verified' THEN $4::timestamptz END,
 				aadhaar_last4 = $5 WHERE user_id = $1 AND request_id = $2 AND status = 'pending'`,
 			userID, requestID, status, s.d.Now(), who.Last4)
@@ -164,7 +169,7 @@ func (s *Service) failKYC(ctx context.Context, userID, requestID, reason string)
 	return err
 }
 
-// ---------------------------------------------------------------- HTTP
+// HTTP
 
 func (s *Service) handleKYCStart(w http.ResponseWriter, r *http.Request) error {
 	p, err := auth.Require(r.Context())

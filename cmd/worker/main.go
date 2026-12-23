@@ -63,11 +63,13 @@ func run() error {
 		return err
 	}
 	slog.Info("worker started", "version", cfg.Version, "built", config.BuildVersion(), "startup_ms", time.Since(started).Milliseconds())
-	if b := config.BuildVersion(); b != "dev" && b != cfg.Version {
+	if b := config.BuildVersion(); b != cfg.Version {
 		slog.Warn("BM_VERSION is not the version this binary was built as", "version", cfg.Version, "built", b)
 	}
+	// The signal starts a graceful stop: no new jobs are taken, and running
+	// ones have jobs.StopGrace to finish before they are cancelled.
 	<-ctx.Done()
-	stopCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	stopCtx, cancel := context.WithTimeout(context.Background(), jobs.StopGrace+10*time.Second)
 	defer cancel()
 	return client.Stop(stopCtx)
 }

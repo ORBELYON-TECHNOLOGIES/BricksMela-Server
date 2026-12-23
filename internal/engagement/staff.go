@@ -16,7 +16,7 @@ import (
 	"bricksmela/backend/internal/search"
 )
 
-// ---------------------------------------------------------------- reports queue (REPORT-01)
+// Reports queue (REPORT-01)
 
 // ReportItem is one reported listing or review with its unresolved reports,
 // for staff.
@@ -38,13 +38,17 @@ type ReportItem struct {
 // OpenReports lists reported items: those hidden automatically (Under
 // review) first, then by reporters, oldest first.
 func (s *Service) OpenReports(ctx context.Context) ([]ReportItem, error) {
+	// A report whose item no longer exists (a review its author deleted, or
+	// one removed with its listing or its author's account) has nothing left
+	// to decide: it is left out, or one such row would fail the whole list.
 	rows, err := s.d.Pool.Query(ctx, `SELECT r.target, r.target_id::text, r.status, r.reason, r.note, r.reporter_id::text, r.created_at,
 			coalesce(l.id, rl.id)::text, coalesce(l.name, rl.name, ''), coalesce(l.status, rv.status, 'deleted'), rv.text
 		FROM engagement.reports r
 		LEFT JOIN listing.listings l ON r.target = 'listing' AND l.id = r.target_id
 		LEFT JOIN engagement.reviews rv ON r.target = 'review' AND rv.id = r.target_id
 		LEFT JOIN listing.listings rl ON rl.id = rv.listing_id
-		WHERE r.status IN ('open', 'underReview') ORDER BY r.created_at LIMIT 5000`)
+		WHERE r.status IN ('open', 'underReview') AND coalesce(l.id, rl.id) IS NOT NULL
+		ORDER BY r.created_at LIMIT 5000`)
 	if err != nil {
 		return nil, err
 	}
@@ -100,8 +104,9 @@ func (s *Service) OpenReports(ctx context.Context) ([]ReportItem, error) {
 	return out, nil
 }
 
-// ReportDecisions: action taken (the listing is rejected, the review stays
-// hidden) or dismissed (no breach: the item is shown again).
+// ReportDecisions are the outcomes of a report: action taken (the listing is
+// rejected, the review stays hidden) or dismissed (no breach: the item is
+// shown again).
 var ReportDecisions = []string{"actionTaken", "dismissed"}
 
 // DecideReport resolves every unresolved report of one item, tells each
@@ -187,6 +192,10 @@ func (s *Service) applyReportDecision(ctx context.Context, tx pgx.Tx, ch *search
 		return "", err
 	}
 	switch {
+	case decision == "actionTaken" && (domain.Final(l.Status) || l.Status == domain.Draft):
+		// The listing is already gone from every search for good (its
+		// publisher deleted it, or it was rejected): there is nothing left
+		// to remove, and the reports are closed as acted on.
 	case decision == "actionTaken":
 		if reject == nil {
 			return "", apperr.New(apperr.Forbidden)
@@ -202,15 +211,15 @@ func (s *Service) applyReportDecision(ctx context.Context, tx pgx.Tx, ch *search
 			return "", err
 		}
 	case l.Status == domain.Suspended && l.StatusNote != nil && *l.StatusNote == ReportedNote:
-		// No breach: back to Live, exactly where the reports left it.
-		if err := s.listings.Transition(ctx, tx, ch, l, domain.Live, "staff", ""); err != nil {
+		// No breach: back to the status it had when the reports hid it.
+		if err := s.listings.RestoreReported(ctx, tx, ch, l, "staff", "reports dismissed"); err != nil {
 			return "", err
 		}
 	}
 	return l.Content.Name, nil
 }
 
-// ---------------------------------------------------------------- review moderation (REVIEW-02)
+// Review moderation (REVIEW-02)
 
 // StaffReview is a review as moderators see it.
 type StaffReview struct {
@@ -241,7 +250,7 @@ func (s *Service) StaffReviews(ctx context.Context, status, query string) ([]Sta
 	rows, err := s.d.Pool.Query(ctx, `SELECT r.id::text, r.listing_id::text, l.name, u.full_name, r.stars, r.text, r.status,
 			r.reply_text, r.reply_status, r.created_at
 		FROM engagement.reviews r JOIN listing.listings l ON l.id = r.listing_id JOIN identity.users u ON u.id = r.tenant_id
-		WHERE ($1 = 'attention' AND (r.status = 'flagged' OR r.reply_status = 'flagged') OR r.status = $1)
+		WHERE r.withdrawn_at IS NULL AND ($1 = 'attention' AND (r.status = 'flagged' OR r.reply_status = 'flagged') OR r.status = $1)
 			AND ($2 = '' OR l.name ILIKE '%' || $2 || '%' OR r.text ILIKE '%' || $2 || '%')
 		ORDER BY r.created_at DESC LIMIT 200`, status, text.EscapeLike(query))
 	if err != nil {
@@ -274,7 +283,8 @@ func (s *Service) SetReviewVisibility(ctx context.Context, tx pgx.Tx, reviewID s
 	}
 	var listingID string
 	var hasReply bool
-	err := tx.QueryRow(ctx, `SELECT listing_id::text, reply_text IS NOT NULL FROM engagement.reviews WHERE id = $1 FOR UPDATE`, reviewID).
+	err := tx.QueryRow(ctx, `SELECT listing_id::text, reply_text IS NOT NULL FROM engagement.reviews
+		WHERE id = $1 AND withdrawn_at IS NULL FOR UPDATE`, reviewID).
 		Scan(&listingID, &hasReply)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, apperr.New(apperr.NotFound)

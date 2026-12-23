@@ -51,7 +51,7 @@ func (r *Recorder) flushUsage(ctx context.Context, usage map[usageKey]int) error
 	return err
 }
 
-// ---------------------------------------------------------------- counting wrappers
+// Counting wrappers
 
 type countedMail struct {
 	messaging.Mailer

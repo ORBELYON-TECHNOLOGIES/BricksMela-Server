@@ -176,6 +176,7 @@ func (m *Metrics) Gauge(name, help string, read func() (float64, bool)) {
 	m.mu.Unlock()
 }
 
+// NewMetrics returns an empty set of metrics.
 func NewMetrics() *Metrics {
 	return &Metrics{series: map[seriesKey]*series{}, start: time.Now()}
 }
@@ -193,12 +194,24 @@ func statusClass(code int) string {
 	}
 }
 
+// MethodLabel is the method as metrics and traces name it. The method of a
+// request is any word the client chooses to send; kept as it came, each new
+// word would open a new series that is held and exported for as long as the
+// process runs.
+func MethodLabel(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return method
+	}
+	return "OTHER"
+}
+
 // Observe records one request.
 func (m *Metrics) Observe(method, route string, status int, d time.Duration) {
 	if route == "" {
 		route = "unmatched"
 	}
-	k := seriesKey{method, route, statusClass(status)}
+	k := seriesKey{MethodLabel(method), route, statusClass(status)}
 	m.mu.RLock()
 	s := m.series[k]
 	m.mu.RUnlock()

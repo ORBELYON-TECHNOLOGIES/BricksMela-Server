@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -32,6 +33,8 @@ type PublisherHooks struct {
 	HasLive  func(ctx context.Context, tx pgx.Tx, userID string) (bool, error)
 }
 
+// Service is the billing module: plans, orders, payments, entitlements,
+// invoices and refunds.
 type Service struct {
 	d     *core.Deps
 	ids   *identity.Service
@@ -41,6 +44,8 @@ type Service struct {
 	Counts Counts
 }
 
+// New builds the billing module and registers what it does when an account
+// is closed.
 func New(d *core.Deps, ident *identity.Service, ent *Entitlements) *Service {
 	s := &Service{d: d, ids: ident, Ent: ent}
 	ident.OnClose(s.closeAccount)
@@ -279,7 +284,7 @@ func (s *Service) Quote(ctx context.Context, p auth.Principal, planCode string, 
 	return s.quote(plan, pr), nil
 }
 
-// ---------------------------------------------------------------- orders
+// Orders
 
 // Order is a purchase attempt (bm_api orderFromJson).
 type Order struct {
@@ -391,8 +396,9 @@ type CheckoutRequest struct {
 // builds made before Cashfree, which open Razorpay only.
 var appGateways = []string{"razorpay"}
 
-// CreateOrder makes an order and, for Razorpay, the provider order or
-// subscription. Retrying with the same Idempotency-Key returns the same order.
+// CreateOrder makes an order and, for a paid online checkout, the order or
+// subscription at the active gateway. Retrying with the same
+// Idempotency-Key returns the same order.
 func (s *Service) CreateOrder(ctx context.Context, p auth.Principal, key string, in CheckoutRequest) (*Order, error) {
 	hash, err := httpx.RequestHash(in)
 	if err != nil {
@@ -593,9 +599,21 @@ func (s *Service) openGatewayOrder(ctx context.Context, userID string, o *Order,
 	notes := map[string]string{"orderId": o.ID, "plan": o.Plan.Code}
 	var co payments.Checkout
 	if o.AutoRenew {
+		// The days this order buys are added after a plan that is already
+		// running, so the first renewal is due when those days end.
+		var runningEnd *time.Time
+		// Its own error variable: the gateway's answer below is checked
+		// through the one declared outside this block.
+		ent, entErr := s.Ent.Get(ctx, s.d.Pool, userID, o.audience)
+		if entErr != nil {
+			return entErr
+		}
+		if ent != nil && ent.Status == "active" {
+			runningEnd = ent.EndsAt
+		}
 		co, err = gw.CreateSubscription(ctx, payments.SubscriptionRequest{Reference: o.ID, PlanRef: o.Plan.planRef(name),
 			PlanName: "BricksMela " + o.Plan.Code, AmountPaise: total, RenewalPaise: total, IntervalDays: o.Plan.Days,
-			FirstRenewal: s.d.Now().AddDate(0, 0, o.Plan.Days), Customer: buyer, Notes: notes})
+			FirstRenewal: firstRenewal(s.d.Now(), runningEnd, o.Plan.Days), Customer: buyer, Notes: notes})
 	} else {
 		co, err = gw.CreateOrder(ctx, payments.OrderRequest{Reference: o.ID, AmountPaise: total, Customer: buyer, Notes: notes})
 	}
@@ -608,6 +626,30 @@ func (s *Service) openGatewayOrder(ctx context.Context, userID string, o *Order,
 	o.providerOrderID, o.subscriptionRef = nonEmpty(co.OrderRef), nonEmpty(co.SubscriptionRef)
 	o.legacy()
 	return nil
+}
+
+// renewalDebitLatest is the latest time of day (IST) at which a renewal is
+// debited on a plan's last day. The plan ends at 11:59:59 pm that day; a
+// debit takes time to be confirmed, and one made late in the evening would
+// be confirmed after the plan had ended and its listings were paused.
+const renewalDebitLatest = 12 * time.Hour
+
+// firstRenewal is when the gateway takes the first renewal debit of a plan
+// of the given days bought now: on the last day of the period the purchase
+// pays for, at the time of day of the purchase but not after noon. The
+// period follows the plan that is already running (runningEnd, nil when
+// there is none), as grant adds its days: without that, a buyer with days
+// left would be debited for the renewal that many days early, every period.
+//
+// A publisher's first plan starts when the first listing goes live, which
+// is not known here; it is taken to start now, so its renewal can be due
+// before the period ends. Its days are added to the plan all the same.
+func firstRenewal(now time.Time, runningEnd *time.Time, days int) time.Time {
+	end := ist.PlanEnd(now, days)
+	if runningEnd != nil && runningEnd.After(now) {
+		end = ist.Extend(*runningEnd, days)
+	}
+	return ist.Date(end).Add(min(now.Sub(ist.Date(now)), renewalDebitLatest)).UTC()
 }
 
 // insertOrder stores the pending order. A free trial or a fully discounted
@@ -827,7 +869,11 @@ func (s *Service) applyPayment(ctx context.Context, orderID, gateway string, pay
 				((o.providerOrderID != nil && pay.OrderRef == *o.providerOrderID) ||
 					(o.subscriptionRef != nil && pay.SubscriptionRef == *o.subscriptionRef))
 			if !matches {
-				return s.toReconciliation(ctx, tx, o, "payment does not match the order")
+				if pay.Currency != "INR" {
+					// Not an amount this service can refund by itself.
+					return s.toReconciliation(ctx, tx, o, "payment does not match the order")
+				}
+				return s.hold(ctx, tx, o, gateway, pay.ID, pay.AmountPaise, "payment does not match the order")
 			}
 			return s.settle(ctx, tx, o, gateway, pay.ID, pay.AmountPaise)
 		})
@@ -882,6 +928,17 @@ func (s *Service) applyPlayPurchase(ctx context.Context, orderID, token string) 
 		if err := s.settle(ctx, tx, locked, "googlePlay", pp.OrderID, locked.Breakdown.Total()); err != nil {
 			return err
 		}
+		// Google sets the day a subscription is paid up to, and its periods
+		// are not always the plan's number of days. Where Google's day is
+		// the later one, the plan runs to it, so the plan never ends before
+		// the renewal that Google has already timed.
+		if locked.AutoRenew && !pp.ExpiryTime.IsZero() {
+			if _, err := tx.Exec(ctx, `UPDATE billing.entitlements SET ends_at = $3, updated_at = $4
+				WHERE user_id = $1 AND audience = $2 AND source_order_id = $5 AND status = 'active' AND ends_at < $3`,
+				locked.userID, locked.audience, playPaidUntil(pp.ExpiryTime), s.d.Now(), locked.ID); err != nil {
+				return err
+			}
+		}
 		if pp.Acknowledged {
 			return nil
 		}
@@ -917,7 +974,7 @@ func (s *Service) settle(ctx context.Context, tx pgx.Tx, o *Order, provider, pay
 		return s.d.Jobs.InsertTx(ctx, tx, DuplicateRefundArgs{OrderID: o.ID, PaymentID: paymentID, Provider: provider, AmountPaise: amount}, nil)
 	}
 	if s.d.Now().Sub(o.CreatedAt) > 24*time.Hour {
-		return s.toReconciliation(ctx, tx, o, "confirmed after 24 hours: payment "+paymentID)
+		return s.hold(ctx, tx, o, provider, paymentID, amount, "confirmed after 24 hours")
 	}
 	// The promo limits were checked when the order was created; several
 	// orders opened with one code before any was paid would all pass that
@@ -926,22 +983,24 @@ func (s *Service) settle(ctx context.Context, tx pgx.Tx, o *Order, provider, pay
 	if open, err := s.promoOpen(ctx, tx, o); err != nil {
 		return err
 	} else if !open {
-		return s.toReconciliation(ctx, tx, o, "promo code limit reached before payment "+paymentID)
+		return s.hold(ctx, tx, o, provider, paymentID, amount, "promo code limit reached before the payment")
 	}
 	return s.fulfil(ctx, tx, o, provider, paymentID, amount)
 }
 
-// promoOpen re-checks the order's promo code limits (in total and per user)
-// with the code's row locked, so orders fulfilled at the same moment cannot
-// both take the last use. An order without a promo code is always open.
+// promoOpen re-checks the order's promo code limits (in total, per user and
+// first purchase only) with the code's row locked, so orders fulfilled at
+// the same moment cannot both take the last use. An order without a promo
+// code is always open.
 func (s *Service) promoOpen(ctx context.Context, tx pgx.Tx, o *Order) (bool, error) {
 	if o.Breakdown.PromoCode == nil {
 		return true, nil
 	}
 	var total, perUser *int
 	var used int
-	err := tx.QueryRow(ctx, `SELECT total_limit, per_user_limit, used FROM billing.promo_codes WHERE code = $1 FOR UPDATE`,
-		*o.Breakdown.PromoCode).Scan(&total, &perUser, &used)
+	var first bool
+	err := tx.QueryRow(ctx, `SELECT total_limit, per_user_limit, used, first_purchase_only FROM billing.promo_codes WHERE code = $1 FOR UPDATE`,
+		*o.Breakdown.PromoCode).Scan(&total, &perUser, &used, &first)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return false, nil
 	}
@@ -950,6 +1009,18 @@ func (s *Service) promoOpen(ctx context.Context, tx pgx.Tx, o *Order) (bool, err
 	}
 	if total != nil && used >= *total {
 		return false, nil
+	}
+	// A code for a first purchase: another order of this buyer may have
+	// been paid since this one was opened with the discount.
+	if first {
+		var paid int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM billing.orders WHERE user_id = $1 AND state = 'success' AND id <> $2`,
+			o.userID, o.ID).Scan(&paid); err != nil {
+			return false, err
+		}
+		if paid > 0 {
+			return false, nil
+		}
 	}
 	if perUser != nil {
 		var n int
@@ -960,6 +1031,52 @@ func (s *Service) promoOpen(ctx context.Context, tx pgx.Tx, o *Order) (bool, err
 		return n < *perUser, nil
 	}
 	return true, nil
+}
+
+// hold keeps a verified payment that is not applied to its order (it came
+// too late, does not match, or the promo code ran out first). The buyer has
+// paid and received nothing, so the money must have a way back: the payment
+// is recorded, the order goes to reconciliation, and the refund of that
+// payment is put in the Finance queue. It is recorded as a payment waiting
+// for its refund, exactly like a second payment for one order, and approving
+// the refund pays back that payment and closes the order.
+//
+// The same payment reported again changes nothing.
+func (s *Service) hold(ctx context.Context, tx pgx.Tx, o *Order, provider, paymentID string, amount int64, why string) error {
+	if paymentID == "" || amount <= 0 {
+		return s.toReconciliation(ctx, tx, o, why)
+	}
+	now := s.d.Now()
+	tag, err := tx.Exec(ctx, `INSERT INTO billing.payments (id, order_id, provider, provider_payment_id, amount_paise, status, created_at)
+		VALUES ($1, $2, $3, $4, $5, 'duplicateReview', $6) ON CONFLICT (provider, provider_payment_id) DO NOTHING`,
+		ids.New(), o.ID, provider, paymentID, amount, now)
+	if err != nil || tag.RowsAffected() == 0 {
+		return err
+	}
+	// No ledger line of kind "payment": that kind is money that bought
+	// something. As with a second payment, the ledger shows this one when
+	// it is refunded.
+	note := why + ": payment " + paymentID
+	if o.fulfilled {
+		// The order was paid for and stays as it is; only this payment is
+		// in question.
+		if err := s.note(ctx, tx, o.ID, o.State, note); err != nil {
+			return err
+		}
+	} else if err := s.toReconciliation(ctx, tx, o, note); err != nil {
+		return err
+	}
+	queued, err := tx.Exec(ctx, `INSERT INTO billing.refunds (id, order_id, user_id, amount_paise, reason, status, requested_at, updated_at,
+			provider_payment_id)
+		VALUES ($1, $2, $3, $4, $5, 'due', $6, $6, $7)
+		ON CONFLICT (order_id, (coalesce(provider_payment_id, ''))) DO NOTHING`, ids.New(), o.ID, o.userID, amount, note, now, paymentID)
+	if err != nil {
+		return err
+	}
+	if queued.RowsAffected() == 1 {
+		db.AfterCommit(tx, func() { s.Counts.Refunds.Inc("queued") })
+	}
+	return nil
 }
 
 func (s *Service) toReconciliation(ctx context.Context, tx pgx.Tx, o *Order, note string) error {
@@ -1044,11 +1161,13 @@ func (s *Service) grant(ctx context.Context, tx pgx.Tx, o *Order, days int) erro
 	if err != nil {
 		return err
 	}
-	// A new mandate replaces the one the plan renewed by: the earlier one is
-	// cancelled at its gateway, or both would debit the buyer every period.
-	// (A one-time purchase on top of an auto-renew plan leaves its mandate
-	// as it is: the buyer turns auto-renew off to end it.)
-	if sub := o.subscription(); sub != "" && ent != nil && ent.subscriptionID != nil && *ent.subscriptionID != "" && *ent.subscriptionID != sub {
+	// The last purchase decides how the plan ends, so a mandate this order
+	// did not bring is cancelled at its gateway: replaced by a new mandate,
+	// it would debit the buyer a second time every period; left behind by a
+	// one-time purchase, it would keep debiting a plan that shows auto-renew
+	// off and gives the buyer no way to stop it. A renewal carries the
+	// mandate it was paid by, and that one stays.
+	if ent != nil && ent.subscriptionID != nil && *ent.subscriptionID != "" && *ent.subscriptionID != o.subscription() {
 		if err := s.d.Jobs.InsertTx(ctx, tx, CancelSubscriptionArgs{SubscriptionID: *ent.subscriptionID}, nil); err != nil {
 			return err
 		}
@@ -1094,10 +1213,10 @@ func (s *Service) grant(ctx context.Context, tx pgx.Tx, o *Order, days int) erro
 			pending_days = excluded.pending_days, auto_renew = excluded.auto_renew, starts_at = excluded.starts_at,
 			ends_at = excluded.ends_at, renewal_price_paise = excluded.renewal_price_paise,
 			renewal_plan_code = excluded.renewal_plan_code, source_order_id = excluded.source_order_id,
-			subscription_id = CASE WHEN excluded.auto_renew THEN coalesce(excluded.subscription_id, billing.entitlements.subscription_id) END,
+			subscription_id = CASE WHEN excluded.auto_renew THEN excluded.subscription_id END,
 			updated_at = excluded.updated_at`,
 		o.userID, o.audience, status, planDays, pending, o.AutoRenew, starts, ends, renewal, o.Plan.Code, o.ID,
-		o.subscriptionRef, now)
+		nonEmpty(o.subscription()), now)
 	if err != nil {
 		return err
 	}
@@ -1139,6 +1258,50 @@ func (s *Service) Entitlement(ctx context.Context, p auth.Principal, audience st
 	return s.Ent.Get(ctx, s.d.Pool, p.UserID, audience)
 }
 
+// playPaidUntil is the plan end for the day Google reports a subscription
+// paid up to: 11:59:59 pm IST on that day.
+func playPaidUntil(expiry time.Time) time.Time {
+	return ist.Date(expiry).AddDate(0, 0, 1).Add(-time.Second).UTC()
+}
+
+// cancelPlayRenewal stops the renewals of a plan bought as a Google Play
+// subscription. Google takes the payments, so auto-renew is off only once
+// Google has been told: switched off here alone, the buyer would be charged
+// again and the next renewal would switch it back on. A plan that was not
+// bought on Google Play has nothing to cancel there.
+func (s *Service) cancelPlayRenewal(ctx context.Context, orderID string) error {
+	if !ids.Valid(orderID) {
+		return nil
+	}
+	var ref *string
+	err := s.d.Pool.QueryRow(ctx, `SELECT provider_order_id FROM billing.orders
+		WHERE id = $1 AND gateway = 'googlePlay' AND auto_renew`, orderID).Scan(&ref)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	token, ok := strings.CutPrefix(deref(ref), "play:")
+	if !ok || token == "" {
+		return nil
+	}
+	err = s.d.Play.CancelSubscription(ctx, token)
+	var pe *payments.ProviderError
+	if errors.As(err, &pe) {
+		switch pe.Status {
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusGone:
+			// Google has no renewal left to stop: the subscription was
+			// cancelled in Google Play already, or it has expired.
+			return nil
+		}
+	}
+	if err != nil {
+		return providerError(err)
+	}
+	return nil
+}
+
 // SetAutoRenew turns auto-renew off (the current period continues) or on
 // again where the provider allows it.
 func (s *Service) SetAutoRenew(ctx context.Context, p auth.Principal, audience string, enabled bool) (*Entitlement, error) {
@@ -1161,6 +1324,8 @@ func (s *Service) SetAutoRenew(ctx context.Context, p auth.Principal, audience s
 			if err := gw.CancelSubscription(ctx, *ent.subscriptionID); err != nil {
 				return nil, providerError(err)
 			}
+		} else if err := s.cancelPlayRenewal(ctx, ent.sourceOrderID); err != nil {
+			return nil, err
 		}
 		err := db.Tx(ctx, s.d.Pool, func(tx pgx.Tx) error {
 			_, err := tx.Exec(ctx, `UPDATE billing.entitlements SET auto_renew = false, renewal_price_paise = NULL, updated_at = $3

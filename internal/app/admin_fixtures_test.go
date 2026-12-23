@@ -35,10 +35,10 @@ func TestAdminAppFixtures(t *testing.T) {
 	lid := submitListing(t, e, owner, "Sunil Ghosh", "9830012345")
 	// A second listing of the same home (a possible duplicate, MOD-04) with a
 	// typed nearby place for staff to curate (LIST-10).
-	owner2 := signUp(t, e, "owner", "second@example.com", "Ravi Sen")
-	content2 := listingContent(e.Clock.Now().Add(48 * time.Hour))
-	content2["nearby"] = []map[string]any{{"name": "Ganguly Sweets", "category": "market", "band": "km05to1"}}
-	live := submitListingContent(t, e, owner2, "Ravi Sen", "9830054321", content2)
+	secondOwner := signUp(t, e, "owner", "second@example.com", "Ravi Sen")
+	secondContent := listingContent(e.Clock.Now().Add(48 * time.Hour))
+	secondContent["nearby"] = []map[string]any{{"name": "Ganguly Sweets", "category": "market", "band": "km05to1"}}
+	live := submitListingContent(t, e, secondOwner, "Ravi Sen", "9830054321", secondContent)
 	// Documents asked for and sent for the first listing (PRIV-03).
 	super.c.Do(http.MethodPost, "/moderation/queue/"+lid+"/decision", map[string]any{"decision": "askDocuments", "reasonCode": "documentsNeeded",
 		"message": "Please send the electricity bill."}, apptest.Key()).Must(t, http.StatusNoContent)
@@ -103,7 +103,7 @@ func TestAdminAppFixtures(t *testing.T) {
 	tenant.Do(http.MethodPost, "/listings/"+live+"/tag", map[string]any{"shareCall": true, "consent": true}, apptest.Key()).Must(t, http.StatusOK)
 	review := tenant.Do(http.MethodPost, "/listings/"+live+"/reviews", map[string]any{"stars": 1, "text": "Rubbish service."}, "").
 		Must(t, http.StatusOK).Body["id"].(string)
-	owner2.Do(http.MethodPost, "/reviews/"+review+"/reply", map[string]string{"text": "Sorry to hear that."}, "").Must(t, http.StatusOK)
+	secondOwner.Do(http.MethodPost, "/reviews/"+review+"/reply", map[string]string{"text": "Sorry to hear that."}, "").Must(t, http.StatusOK)
 	reporter := signUp(t, e, "tenant", "reporter@example.com", "Asha Roy")
 	reporter.Do(http.MethodPost, "/reports", map[string]string{"target": "listing", "targetId": live, "reason": "fake", "note": "Seen elsewhere"}, "").
 		Must(t, http.StatusNoContent)

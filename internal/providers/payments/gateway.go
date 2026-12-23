@@ -46,7 +46,7 @@ func (e *ProviderError) Permanent() bool {
 type Status string
 
 const (
-	Paid    Status = "paid"    // money taken (captured, or authorised with auto-capture)
+	Paid    Status = "paid"    // money taken (captured)
 	Failed  Status = "failed"  // this attempt failed; the buyer may try again
 	Pending Status = "pending" // not decided yet
 )
@@ -135,6 +135,7 @@ const (
 	EventRenewalFailed                 // a renewal charge failed and will be retried
 	EventSubscriptionEnded             // a subscription stopped (cancelled, halted, completed)
 	EventRefunded                      // a refund reached the buyer
+	EventRefundNotPaid                 // a refund the gateway had accepted was cancelled or failed
 )
 
 // Event is a verified webhook in neutral form.
@@ -145,6 +146,7 @@ type Event struct {
 	Payment           Payment
 	SubscriptionRef   string
 	RefundedPaymentID string
+	RefundID          string // the gateway's ID of the refund an EventRefundNotPaid is about
 }
 
 // Capabilities say what a gateway can do, so a payment it cannot complete is

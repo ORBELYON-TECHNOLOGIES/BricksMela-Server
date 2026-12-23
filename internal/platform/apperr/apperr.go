@@ -10,6 +10,7 @@ import (
 	"time"
 )
 
+// Code is an error code as the app receives it.
 type Code string
 
 // Wire codes. The app maps each one (bm_api ApiClient._codes).

@@ -5,18 +5,26 @@
 #
 # Every container has a CPU and a memory limit, so one that leaks or spins
 # cannot take the server down with it. They are sized for the Stage A server
-# of the SRS (8 vCPU, 32 GB): this file allows 16.75 GB in all and the
-# observability file 6.75 GB more, which leaves room for the page cache and
-# the system. The CPU limits add up to more than 8 on purpose: they are
+# of the SRS (8 vCPU, 32 GB): the running services of this file may use up
+# to 20.8 GB in all (PostgreSQL 12 GB of it) and those of the observability
+# file 6.7 GB more. These are ceilings and not what the services use; about
+# 4.5 GB is always left for the system and for building images. The CPU limits add up to more than 8 on purpose: they are
 # caps, not reservations. On a different server change them in proportion,
 # and GOMEMLIMIT with them (about 80% of the container's memory).
+#
+# memswap_limit is memory and swap together. It equals mem_limit everywhere,
+# so no container uses the swap file: one that reaches its limit is stopped
+# and started again by Docker, instead of slowing the whole server down by
+# swapping. The swap file is left for the system itself.
 name: bricksmela
 
 # Every container logs JSON to rotated files; Fluent Bit ships them to
 # VictoriaLogs (docker-compose.observability.yml).
+# The service's name is written with every line, so shipped logs can be
+# told apart by service.
 x-logging: &logging
   driver: json-file
-  options: { max-size: "50m", max-file: "5" }
+  options: { max-size: "50m", max-file: "5", labels: "com.docker.compose.service" }
 
 x-backend: &backend
   image: bricksmela-backend:${BM_VERSION:?set BM_VERSION}
@@ -28,6 +36,7 @@ x-backend: &backend
     # follows the cpus limit by itself.)
     GOMEMLIMIT: 1600MiB
   mem_limit: 2g
+  memswap_limit: 2g
   cpus: 2.0
   logging: *logging
   restart: unless-stopped
@@ -64,6 +73,7 @@ services:
       GOMEMLIMIT: 800MiB
       BM_DATABASE_URL_FILE: /run/secrets/db_owner_url
     mem_limit: 1g
+    memswap_limit: 1g
     cpus: 1.0
     logging: *logging
     read_only: true
@@ -82,11 +92,16 @@ services:
     profiles: ["operator"]
     entrypoint: ["/app/migrate"]
     restart: "no"
+    # Its output goes to the terminal of whoever runs it and nowhere else:
+    # "bm admin create" prints a first password and an authenticator key,
+    # which must not be shipped to the log store.
+    logging: { driver: none }
     environment:
       <<: *backend-env
       GOMEMLIMIT: 800MiB
       BM_DATABASE_URL_FILE: /run/secrets/db_owner_url
     mem_limit: 1g
+    memswap_limit: 1g
     cpus: 1.0
     secrets: [db_owner_url, redis_url, token_seed, field_key, index_key, zeptomail_token, whatsapp_token, r2_access_key,
       r2_secret_key, cashfree_secret_key, razorpay_key_secret, razorpay_webhook_secret, google_service_account,
@@ -122,6 +137,8 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     mem_limit: 1536m
+    memswap_limit: 1536m
+    logging: *logging
     cpus: 1.5
     networks: [private]
 
@@ -162,44 +179,68 @@ services:
     # Every limit in the two Compose files together stays under 28 GB of the
     # server's 32 GB.
     mem_limit: 12g
+    memswap_limit: 12g
     cpus: 4.0
     # Parallel queries share memory through /dev/shm, which Docker makes
     # 64 MB by default: too small once work_mem is raised.
     shm_size: 1g
+    # Its entrypoint starts as root to prepare the data folder, then runs
+    # PostgreSQL as the postgres user; nothing inside may gain privileges.
+    security_opt: ["no-new-privileges:true"]
     # Time for a clean shutdown checkpoint and the last WAL segment's archive.
     stop_grace_period: 120s
     networks: [private]
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U bricksmela -d bricksmela"]
+      # Over TCP: while a new, empty volume is being set up the image runs
+      # a temporary server that listens on the socket only, and it must not
+      # count as ready.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U bricksmela -d bricksmela"]
       interval: 5s
       retries: 20
 
   redis:
-    image: redis:8.8.4-alpine
+    image: redis:8.8.4-alpine@sha256:1273af45b299d2b8b60d0e400d90aa6c2c5b1794f01d6a7ca60ff3ba6e65efb5
     restart: unless-stopped
-    # The password is read from the secret file at start; it never sits in
-    # this file or the environment.
-    command: ["sh", "-c", "exec redis-server --appendonly yes --maxmemory 512mb --maxmemory-policy noeviction --requirepass \"$$(cat /run/secrets/redis_password)\""]
-    secrets: [redis_password]
+    # Started the image's own way ("redis-server" first), so its entrypoint
+    # gives /data to the redis user and drops root and every privilege before
+    # Redis runs. The password is not on the command line: secrets/redis_acl
+    # holds its SHA-256 for the default user ("bm secrets" writes it).
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory", "512mb",
+      "--maxmemory-policy", "noeviction", "--aclfile", "/run/secrets/redis_acl"]
+    secrets: [redis_password, redis_acl]
+    security_opt: ["no-new-privileges:true"]
     volumes: ["redisdata:/data"]
     # maxmemory is 512 MB; rewriting the append-only file copies pages on
     # top of that for a short time.
     mem_limit: 1g
+    memswap_limit: 1g
+    logging: *logging
     cpus: 1.0
     networks: [private]
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli --no-auth-warning -a \"$$(cat /run/secrets/redis_password)\" ping | grep -q PONG"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$(cat /run/secrets/redis_password)\" redis-cli ping | grep -q PONG"]
       interval: 5s
       retries: 20
 
   nginx:
-    image: nginx:1.30.7-alpine
+    image: nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
     ports: ["443:443"]
+    # The visitors' connections end inside this container, and a container
+    # has kernel network settings of its own: the ones "bm provision tune"
+    # sets on the server do not reach it. The congestion control (BBR) is
+    # taken over from the server when the container is created; these two
+    # are not, and are set here to the server's values.
+    sysctls:
+      net.ipv4.tcp_slow_start_after_idle: 0
+      net.ipv4.tcp_max_syn_backlog: 8192
     volumes:
       - ./nginx.conf:/etc/nginx/nginx.conf:ro
       - ./certs:/etc/nginx/certs:ro
     mem_limit: 256m
+    memswap_limit: 256m
+    logging: *logging
     cpus: 1.0
     networks: [private]
     depends_on: [api1, api2]
@@ -222,6 +263,7 @@ secrets:
   db_url: { file: ./secrets/db_url }
   db_owner_url: { file: ./secrets/db_owner_url }
   redis_password: { file: ./secrets/redis_password }
+  redis_acl: { file: ./secrets/redis_acl }
   redis_url: { file: ./secrets/redis_url }
   token_seed: { file: ./secrets/token_seed }
   field_key: { file: ./secrets/field_key }

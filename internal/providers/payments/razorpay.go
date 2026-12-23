@@ -61,7 +61,7 @@ func hexEqual(want []byte, signature string) bool {
 	return err == nil && hmac.Equal(want, got)
 }
 
-// ---------------------------------------------------------------- Razorpay
+// Razorpay
 
 // Razorpay is the Razorpay adapter: orders, subscriptions (UPI Autopay, card
 // and e-mandate), refunds and webhooks.
@@ -108,10 +108,15 @@ type rzpPayment struct {
 	Status         string `json:"status"` // created, authorized, captured, refunded, failed
 }
 
+// neutral reads a Razorpay payment in the server's own terms. Only a
+// captured payment is money taken. An authorised one is a hold on the
+// buyer's money that Razorpay returns if it is never captured, so it stays
+// pending until the capture is reported (the account captures payments
+// automatically, see deploy/OPERATIONS.md).
 func (p rzpPayment) neutral() Payment {
 	status := Pending
 	switch p.Status {
-	case "captured", "authorized":
+	case "captured":
 		status = Paid
 	case "failed":
 		status = Failed
@@ -281,6 +286,8 @@ func (r *Razorpay) Webhook(h http.Header, body []byte) (Event, error) {
 		out.Kind = EventSubscriptionEnded
 	case "refund.processed":
 		out.Kind, out.RefundedPaymentID = EventRefunded, pl.Refund.Entity.PaymentID
+	case "refund.failed":
+		out.Kind, out.RefundedPaymentID, out.RefundID = EventRefundNotPaid, pl.Refund.Entity.PaymentID, pl.Refund.Entity.ID
 	}
 	return out, nil
 }

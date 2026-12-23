@@ -4,6 +4,7 @@
 #
 #   bm firewall apply     fetches Cloudflare's address list, writes the rules,
 #                         keeps them across restarts and refreshes them weekly
+#   bm firewall ensure    does the same, unless the rules are already in force
 #   bm firewall status    the rules in force and the age of the list
 #   bm firewall show      prints the rules it would write, changing nothing
 #   bm firewall remove    takes the rules and the timers away again
@@ -87,7 +88,9 @@ write_rules() {
   iptables -C DOCKER-USER "${rule[@]}" 2>/dev/null || iptables -I DOCKER-USER 1 "${rule[@]}"
 }
 
-install_units() {
+# Writes the unit files. Both services start root's copy of this script, not
+# the one in the checkout (lib.sh, "Root's timers").
+write_units() {
   cat > "$UNIT_DIR/bricksmela-edge-firewall.service" <<EOF
 [Unit]
 Description=BricksMela: only Cloudflare reaches port $PORT
@@ -98,7 +101,7 @@ Before=docker.service
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/bin/bash $OPS_DIR/firewall-cloudflare.sh restore
+ExecStart=/bin/bash $ROOT_OPS_DIR/firewall-cloudflare.sh restore
 
 [Install]
 WantedBy=multi-user.target
@@ -111,7 +114,7 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-ExecStart=/bin/bash $OPS_DIR/firewall-cloudflare.sh refresh
+ExecStart=/bin/bash $ROOT_OPS_DIR/firewall-cloudflare.sh refresh
 EOF
   cat > "$UNIT_DIR/bricksmela-edge-firewall-refresh.timer" <<EOF
 [Unit]
@@ -126,13 +129,22 @@ Persistent=true
 WantedBy=timers.target
 EOF
   systemctl daemon-reload
+}
+
+install_units() {
+  install_root_scripts
+  write_units
   systemctl enable bricksmela-edge-firewall.service
   systemctl enable --now bricksmela-edge-firewall-refresh.timer
 }
 
+in_force() {
+  iptables -S DOCKER-USER 2>/dev/null | grep -q -- '-j BM-EDGE'
+}
+
 status() {
   step "Rules for port $PORT"
-  if iptables -S DOCKER-USER 2>/dev/null | grep -q -- '-j BM-EDGE'; then
+  if in_force; then
     iptables -S DOCKER-USER | grep -- '-j BM-EDGE' | sed 's/^/    /'
     echo "    Cloudflare ranges allowed: $(iptables -S BM-EDGE | grep -c -- '-j RETURN'); everything else is dropped"
     echo "    address list saved on: $(date -r "$LIST" '+%Y-%m-%d %H:%M %Z' 2>/dev/null || echo unknown)"
@@ -141,26 +153,43 @@ status() {
   fi
 }
 
+apply() {
+  local driver
+  # DOCKER-USER exists only while Docker writes its rules with iptables,
+  # which is its default. With its nftables mode these rules would be ignored.
+  driver="$(docker info --format '{{.FirewallBackend.Driver}}' 2>/dev/null || true)"
+  [[ "$driver" != nftables* ]] || die "Docker is set to its nftables firewall mode, where this script's rules have no effect: nothing was changed"
+  step "Fetching Cloudflare's address list"
+  fetch_list || die "the list could not be fetched or did not look right: nothing was changed"
+  ok "$(wc -l < "$LIST") ranges"
+  step "Writing the rules"
+  write_rules
+  install_units
+  status
+  echo "    Test from outside: https://<server address> must time out; the site through Cloudflare must work."
+}
+
 case "${1:-}" in
   apply)
     require_root "$@"
-    # DOCKER-USER exists only while Docker writes its rules with iptables,
-    # which is its default. With its nftables mode these rules would be ignored.
-    driver="$(docker info --format '{{.FirewallBackend.Driver}}' 2>/dev/null || true)"
-    [[ "$driver" != nftables* ]] || die "Docker is set to its nftables firewall mode, where this script's rules have no effect: nothing was changed"
-    step "Fetching Cloudflare's address list"
-    fetch_list || die "the list could not be fetched or did not look right: nothing was changed"
-    ok "$(wc -l < "$LIST") ranges"
-    step "Writing the rules"
-    write_rules
-    install_units
-    status
-    echo "    Test from outside: https://<server address> must time out; the site through Cloudflare must work."
+    apply
+    ;;
+  ensure)
+    # Run by "bm release" before Nginx first starts, so that port 443 never
+    # answers anyone but Cloudflare.
+    require_root "$@"
+    if in_force; then ok "only Cloudflare reaches port $PORT"; else apply; fi
     ;;
   refresh)
     # Run weekly by the timer. A failed download keeps the list in force.
     require_root "$@"
     if fetch_list; then write_rules; ok "list refreshed: $(wc -l < "$LIST") ranges"; else die "refresh failed: the saved list stays in force"; fi
+    ;;
+  units)
+    # Run by "bm install" and by every release: writes the unit files again
+    # when they are installed, and nothing otherwise.
+    require_root "$@"
+    if [[ -f "$UNIT_DIR/bricksmela-edge-firewall.service" ]]; then write_units; fi
     ;;
   restore)
     # Run at every start of the server, before Docker, from the saved list.
@@ -189,5 +218,5 @@ case "${1:-}" in
     iptables -X BM-EDGE 2>/dev/null || true
     ok "rules and timers removed: port $PORT answers anyone again"
     ;;
-  *) die "usage: bm firewall apply|status|show|remove" ;;
+  *) die "usage: bm firewall apply|ensure|status|show|remove" ;;
 esac

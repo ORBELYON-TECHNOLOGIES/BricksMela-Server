@@ -2,11 +2,26 @@
 groups:
   - name: bricksmela
     rules:
+      - alert: Heartbeat
+        # Fires all the time, on purpose. Alertmanager sends it every few
+        # minutes to a heartbeat check outside this server (bm alerts
+        # heartbeat), which raises the alarm when it stops coming: the
+        # server, vmalert or Alertmanager is down, and nothing here could
+        # say so. It never goes to the chat (see the route in
+        # secrets/alertmanager.yml).
+        expr: vector(1)
+        labels: { severity: none }
+        annotations: { summary: "The server's monitoring is alive" }
+
       - alert: HighErrorRate
-        # PERF-04: server errors under 0.1% of requests.
+        # PERF-04: server errors under 0.1% of requests. Measured over 30
+        # minutes and only with at least 50 requests in them: with a handful
+        # of requests one stray error is a large share and no sign of a fault
+        # (ApiDown and the readiness alerts cover an API that does not answer).
         expr: |
-          sum(rate(bm_http_requests_total{status="5xx"}[5m]))
-            / clamp_min(sum(rate(bm_http_requests_total[5m])), 1) > 0.001
+          sum(increase(bm_http_requests_total{status="5xx"}[30m]))
+            / sum(increase(bm_http_requests_total[30m])) > 0.001
+          and sum(increase(bm_http_requests_total[30m])) >= 50
         for: 5m
         labels: { severity: page }
         annotations: { summary: "Server errors above 0.1% of requests" }
@@ -119,3 +134,49 @@ groups:
         for: 10m
         labels: { severity: warn }
         annotations: { summary: "The application connects to PostgreSQL with a role that can change the schema" }
+
+      - alert: RedisDown
+        # Rate limits, sessions' revocation list and cached searches live in
+        # Redis; the API answers 503 on what needs it while it is away.
+        expr: redis_up == 0
+        for: 2m
+        labels: { severity: page }
+        annotations: { summary: "Redis is not answering" }
+
+      - alert: RedisMemoryHigh
+        # Redis has a fixed limit and refuses writes when full (noeviction),
+        # so this warns while there is still room.
+        expr: redis_memory_used_bytes / redis_memory_max_bytes > 0.8 and redis_memory_max_bytes > 0
+        for: 10m
+        labels: { severity: warn }
+        annotations: { summary: "Redis is using more than 80% of its memory limit" }
+
+      - alert: ExporterDown
+        # The alerts on disk, PostgreSQL, Redis and backups read these three.
+        # While one is away its alerts cannot fire.
+        expr: up{job=~"node|postgres|redis"} == 0
+        for: 5m
+        labels: { severity: warn }
+        annotations: { summary: "The {{ $labels.job }} exporter is not answering, so its alerts cannot fire" }
+
+      - alert: BackupFailed
+        # DR-01. deploy/ops/backup.sh reports how every run ended.
+        expr: bm_backup_last_run_success == 0
+        for: 1m
+        labels: { severity: page }
+        annotations: { summary: "The last {{ $labels.kind }} database backup failed: journalctl -u 'bricksmela-backup@*'" }
+
+      - alert: BackupOverdue
+        # A backup runs every night: full on Sunday, differential otherwise.
+        expr: time() - max(bm_backup_last_success_timestamp_seconds{kind=~"full|diff"}) > 93600
+        for: 15m
+        labels: { severity: page }
+        annotations: { summary: "No database backup has finished for more than 26 hours" }
+
+      - alert: BackupNotReported
+        # No result at all: the timers are not installed (bm backup schedule)
+        # or node-exporter does not read the metrics folder.
+        expr: absent(bm_backup_last_success_timestamp_seconds{kind=~"full|diff"})
+        for: 26h
+        labels: { severity: warn }
+        annotations: { summary: "No database backup has reported a result" }

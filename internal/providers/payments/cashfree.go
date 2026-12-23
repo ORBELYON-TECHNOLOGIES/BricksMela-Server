@@ -362,8 +362,11 @@ func (c *Cashfree) Webhook(h http.Header, body []byte) (Event, error) {
 		return Event{}, err
 	}
 	d := ev.Data
+	// The refund's status is part of the ID: one refund reports PENDING and
+	// later SUCCESS or CANCELLED, and the later event must not be taken for
+	// a repeat of the first.
 	out := Event{ID: strings.Join([]string{ev.Type, string(d.Payment.ID), string(d.Refund.ID), string(d.ID), string(d.CfRefundID),
-		d.Subscription.ID, d.Subscription.Status, d.Status}, ":")}
+		d.Subscription.ID, d.Subscription.Status, d.Status, d.Refund.Status, d.RefundStatus}, ":")}
 	if n, err := strconv.ParseInt(ts, 10, 64); err == nil {
 		if n > 1e12 { // milliseconds
 			out.At = time.UnixMilli(n)
@@ -379,8 +382,13 @@ func (c *Cashfree) Webhook(h http.Header, body []byte) (Event, error) {
 		}
 		out.Kind, out.Payment = EventPayment, p
 	case "REFUND_STATUS_WEBHOOK":
-		if d.Refund.Status == "SUCCESS" {
+		switch d.Refund.Status {
+		case "SUCCESS":
 			out.Kind, out.RefundedPaymentID = EventRefunded, string(d.Refund.PaymentID)
+		case "CANCELLED", "FAILED":
+			// Accepted earlier and not paid after all (a refund Cashfree
+			// could not fund is cancelled).
+			out.Kind, out.RefundedPaymentID, out.RefundID = EventRefundNotPaid, string(d.Refund.PaymentID), string(d.Refund.ID)
 		}
 	case "SUBSCRIPTION_AUTH_STATUS", "SUBSCRIPTION_PAYMENT_SUCCESS", "SUBSCRIPTION_PAYMENT_FAILED", "SUBSCRIPTION_PAYMENT_CANCELLED":
 		p, err := d.cfSubPayment.neutral(d.Subscription.ID)
@@ -401,8 +409,11 @@ func (c *Cashfree) Webhook(h http.Header, body []byte) (Event, error) {
 			out.Kind, out.SubscriptionRef = EventSubscriptionEnded, d.Subscription.ID
 		}
 	case "SUBSCRIPTION_REFUND_STATUS":
-		if d.RefundStatus == "SUCCESS" {
+		switch d.RefundStatus {
+		case "SUCCESS":
 			out.Kind, out.RefundedPaymentID = EventRefunded, string(d.ID)
+		case "CANCELLED", "FAILED":
+			out.Kind, out.RefundedPaymentID, out.RefundID = EventRefundNotPaid, string(d.ID), string(d.CfRefundID)
 		}
 	}
 	return out, nil

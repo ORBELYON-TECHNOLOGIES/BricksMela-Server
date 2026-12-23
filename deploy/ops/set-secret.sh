@@ -7,7 +7,7 @@
 #   bm secret origin.key < file       or give the file
 #   bm secret                         lists the names
 #
-# The services read a secret when they start: run "bm deploy <version>" (or
+# The services read a secret when they start: run "bm deploy" (or
 # "bm restart <service>") afterwards.
 . "$(dirname "$0")/lib.sh"
 refuse_root

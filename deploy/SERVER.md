@@ -35,6 +35,14 @@ the backup is restored on a new one (`OPERATIONS.md`, section 3).
   password. The `bm` command asks for `sudo` by itself when a task needs Docker.
 - One command runs as root without the password: `bm verify`, the read-only
   security report.
+- What root runs by itself never comes from the checkout, which belongs to
+  `bricksmela`: the backup and firewall timers, and `bm verify`, start copies
+  that belong to root (`/usr/local/lib/bricksmela/ops`,
+  `/usr/local/sbin/bm-verify`). Otherwise whoever got into the `bricksmela`
+  account would be root at the next timer run, without its password.
+  `bm install` and every release make the copies current. What stays true:
+  a `bm` command that asks for `sudo` runs the checkout's scripts as root,
+  so the `bricksmela` key and password together are the keys to the server.
 - The hosting panel reaches the server over SSH. If the hosting company
   changes its addresses, the panel's terminal stops working until the two
   addresses are updated: run `provision.sh lock-root` again with the new
@@ -53,9 +61,10 @@ own explanation at the top; `deploy/bm` only names them.
 |---|---|---|
 | `bm status` | The version in service, every container, API readiness, disk, memory | `status.sh` |
 | `bm doctor` | Pre-flight check: what is ready, what is missing and how to fix it | `doctor.sh` |
+| `bm release` | The newest code into service in one command: fetches it, runs the pre-flight check, builds the version named in the `VERSION` file, proves backups work, deploys without downtime, starts monitoring, removes old images | `release.sh` |
 | `bm update` | Fetches the latest code from GitHub; changes nothing in service | `bm` |
-| `bm build <version>` | Builds the images of a version from the checked-out code | `build-images.sh` |
-| `bm deploy <version>` | Puts a version into service without downtime; puts the old one back if the new one does not start | `deploy.sh` |
+| `bm build` | Builds the images of the checked-out code, named after its `VERSION` file | `build-images.sh` |
+| `bm deploy` | Starts the version in service afresh without downtime (`bm deploy <version>` names another built version); puts the old one back if the new one does not start | `deploy.sh` |
 | `bm rollback` | Goes back to the version before | `deploy.sh` |
 | `bm logs`, `ps`, `restart`, `stop`, `up` | One service at a time | `bm` |
 | `bm secrets` | Creates the secrets the server makes for itself | `init-secrets.sh` |
@@ -65,23 +74,28 @@ own explanation at the top; `deploy/bm` only names them.
 | `bm alerts telegram`, `test` | Sends the server's alerts to a Telegram chat; sends a test message | `alerts.sh` |
 | `bm migrate` | Applies the database migrations | `bm` |
 | `bm db roles` | Logins for the two restricted database roles | `db-roles.sh` |
-| `bm backup …` | Backup settings, repository, backups and their schedule | `backup.sh` |
-| `bm firewall …` | Lets only Cloudflare reach port 443 | `firewall-cloudflare.sh` |
+| `bm backup <task>` | Backup settings, repository, backups, their check and their schedule | `backup.sh` |
+| `bm firewall <task>` | Lets only Cloudflare reach port 443 | `firewall-cloudflare.sh` |
+| `bm restore-drill --drill-server` | Restore test on a separate drill server; never on this one | `restore-drill.sh` |
 | `bm admin create`, `bm pincodes` | A Super Admin account; the PIN code directory | `bm` |
 | `bm verify` | Security report: SSH rules, firewall, fail2ban, updates, open ports | `bm-verify.sh` |
 
 Three things every task follows:
 
-- **It checks before it changes.** `bm deploy` and `bm up` run the pre-flight
-  check first and touch nothing when something is missing.
+- **It checks before it changes.** `bm release`, `bm deploy` and `bm up` run
+  the pre-flight check first and touch nothing when something is missing.
 - **It never shows a secret.** Secrets are typed with the screen silent,
   generated on the server, and passed to programs on standard input.
-- **One at a time.** A deploy, a migration and a restart cannot run together;
-  the second one is refused.
+- **One at a time.** A release, a deploy, a migration and a restart cannot
+  run together; the second one is refused.
 
-Two scripts are not `bm` tasks: `ops/provision.sh` (first setup of the
-operating system, section 4) and `ops/restore-drill.sh` (replaces the
-database with the backup; only ever on a drill server).
+One script is not a `bm` task: `ops/provision.sh` (first setup of the
+operating system, section 4), which runs before the `bm` command exists.
+`bm restore-drill` replaces the database with the backup and is only ever
+run on a drill server. It refuses to start without `--drill-server`, on a
+server that is not marked as a drill server (the file
+`/etc/bricksmela/drill-server`, made by hand when a drill server is set up
+and never on this one), and on a server that has a release in service.
 
 ## 4. How the operating system was set up
 
@@ -104,6 +118,7 @@ anything. Each setting is explained in a comment beside it in the script.
 
 ```
 /opt/bricksmela/server/          this repository, branch bricksmela-server
+  VERSION                        the version of this code: 1.0.0
   Dockerfile                     the API, worker and migrate image
   safety/                        the photo safety image
   deploy/
@@ -119,9 +134,13 @@ anything. Each setting is explained in a comment beside it in the script.
 
 /usr/local/bin/bm                starts deploy/bm from any folder ("bm install")
 /usr/local/sbin/bm-verify        the security report ("bm install")
+/usr/local/lib/bricksmela/ops/   root's copies of the scripts its timers run:
+                                 lib.sh, backup.sh, firewall-cloudflare.sh
+                                 ("bm install" and every release refresh them)
 /var/lib/bricksmela/             what the server remembers between commands:
   releases.log                   one line per deploy: time, version, commit, result
   cloudflare-ips-v4.txt          Cloudflare's addresses, for the firewall
+  metrics/backup.prom            how the last backups ended, for the alerts
 /etc/systemd/system/bricksmela-* the backup timers and the firewall units
                                  ("bm backup schedule", "bm firewall apply")
 ```
@@ -164,9 +183,8 @@ anything. Each setting is explained in a comment beside it in the script.
 ## 7. Changing the server
 
 1. Change the file in the repository, never only on the server.
-2. Commit and push; on the server, `bm update`.
-3. `bm build <new version>`, then `bm deploy <new version>`.
-4. `bm status`, and `bm rollback` if it is not right.
+2. Commit and push; on the server, `bm release`.
+3. `bm status`, and `bm rollback` if it is not right.
 
 A change made by hand on the server is lost at the next rebuild and unknown to
 the next person. If one was necessary, write it into the scripts and this file

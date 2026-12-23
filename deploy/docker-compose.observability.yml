@@ -7,7 +7,21 @@
 # Jaeger v2 (Apache-2.0), kept 7 days. Grafana OSS (AGPL-3.0, internal tool run
 # unmodified, allowed by section 20) shows dashboards. Grafana and Jaeger are
 # reached only through Cloudflare Access (ports bound to 127.0.0.1).
-# Image tags are pinned; Renovate proposes updates and CI pins digests.
+# Every image is pinned by its tag and its digest, so what runs changes only
+# when this file does (OPERATIONS.md, section 6, says how to update one).
+
+# No service here needs a Linux privilege: each listens on a high port and
+# writes, at most, to its own volume. So none keeps any, and none can gain one.
+x-restricted: &restricted
+  security_opt: ["no-new-privileges:true"]
+  cap_drop: ["ALL"]
+  # The service's name is written with every log line, as for the
+  # application's services (x-logging in docker-compose.yml), so the logs of
+  # the monitoring itself can be told apart too.
+  logging:
+    driver: json-file
+    options: { max-size: "20m", max-file: "5", labels: "com.docker.compose.service" }
+
 services:
   # Jaeger runs as user 10001 and a new volume belongs to root, so Jaeger
   # could not create its storage folders. This step runs once before Jaeger
@@ -15,20 +29,25 @@ services:
   # one privilege (changing an owner), has no network, and changes nothing
   # when the volume is already Jaeger's.
   jaeger-volume:
-    image: &jaeger_image jaegertracing/jaeger:2.4.0
+    image: &jaeger_image jaegertracing/jaeger:2.4.0@sha256:81afdc6ae85f52a5f063c80fcdb201798bb283d81067211121291b64026c19c2
     user: "0:0"
     entrypoint: ["/bin/sh", "-c", "chown 10001:10001 /badger"]
+    security_opt: ["no-new-privileges:true"]
     cap_drop: [ALL]
     cap_add: [CHOWN]
     network_mode: none
     restart: "no"
     mem_limit: 64m
+    memswap_limit: 64m
     cpus: 0.25
     volumes: ["jaegerdata:/badger"]
 
   jaeger:
     image: *jaeger_image
+    <<: *restricted
+    read_only: true
     mem_limit: 1g
+    memswap_limit: 1g
     cpus: 1.0
     restart: unless-stopped
     depends_on:
@@ -41,8 +60,12 @@ services:
     networks: [private]
 
   victoriametrics:
-    image: victoriametrics/victoria-metrics:v1.112.0
+    image: victoriametrics/victoria-metrics:v1.112.0@sha256:98363e91a586c6cf095833bbb284eddc303d606aa018d6757a74e35a4a4e9afb
+    <<: *restricted
+    read_only: true
+    tmpfs: ["/tmp"]
     mem_limit: 2g
+    memswap_limit: 2g
     cpus: 1.0
     restart: unless-stopped
     command: ["-promscrape.config=/etc/vm/scrape.yml", "-retentionPeriod=30d", "-storageDataPath=/storage"]
@@ -52,18 +75,29 @@ services:
     networks: [private]
 
   vmalert:
-    image: victoriametrics/vmalert:v1.112.0
+    image: victoriametrics/vmalert:v1.112.0@sha256:1656df29a616056136d5636d8994eb02a28f7f2e0456498e08831718bff9dd4b
+    <<: *restricted
+    read_only: true
     mem_limit: 256m
+    memswap_limit: 256m
     cpus: 0.5
     restart: unless-stopped
+    # The state of the alerts is written to VictoriaMetrics and read back at
+    # the start. Without it a restart would begin every "for" wait again,
+    # and an alert that waits a day (BackupNotReported) would never fire on
+    # a server that is updated more often than that.
     command: ["-rule=/etc/vm/alerts.yml", "-datasource.url=http://victoriametrics:8428",
-      "-notifier.url=http://alertmanager:9093", "-evaluationInterval=30s"]
+      "-notifier.url=http://alertmanager:9093", "-evaluationInterval=30s",
+      "-remoteWrite.url=http://victoriametrics:8428", "-remoteRead.url=http://victoriametrics:8428"]
     volumes: ["./observability/alerts.yml:/etc/vm/alerts.yml:ro"]
     networks: [private]
 
   alertmanager:
-    image: prom/alertmanager:v0.28.1
+    image: prom/alertmanager:v0.28.1@sha256:27c475db5fb156cab31d5c18a4251ac7ed567746a2483ff264516437a39b15ba
+    <<: *restricted
+    read_only: true
     mem_limit: 256m
+    memswap_limit: 256m
     cpus: 0.5
     restart: unless-stopped
     command: ["--config.file=/etc/alertmanager/alertmanager.yml"]
@@ -71,17 +105,27 @@ services:
     networks: [private]
 
   victorialogs:
-    image: victoriametrics/victoria-logs:v1.0.0-victorialogs
+    image: victoriametrics/victoria-logs:v1.0.0-victorialogs@sha256:30ae01fbc0ef51e7b929c16f17b85112e763bb8b3427d3b2bc6495df0cbad7ac
+    <<: *restricted
+    read_only: true
+    tmpfs: ["/tmp"]
     mem_limit: 2g
+    memswap_limit: 2g
     cpus: 1.0
     restart: unless-stopped
     command: ["-storageDataPath=/vlogs", "-retentionPeriod=30d"]
     volumes: ["vlogsdata:/vlogs"]
+    # Its own search page (/select/vmui), on the server only, like Grafana.
+    ports: ["127.0.0.1:9428:9428"]
     networks: [private]
 
   fluent-bit:
-    image: fluent/fluent-bit:3.2.8
+    image: fluent/fluent-bit:3.2.8@sha256:14da4a52ecdbb9bd9cb7a16ff6b4c7f391a4006cb13f84b5957e4608cc613e2c
+    <<: *restricted
+    read_only: true
+    tmpfs: ["/tmp"]
     mem_limit: 256m
+    memswap_limit: 256m
     cpus: 0.5
     restart: unless-stopped
     volumes:
@@ -90,8 +134,12 @@ services:
     networks: [private]
 
   grafana:
-    image: grafana/grafana-oss:11.5.2
+    image: grafana/grafana-oss:11.5.8@sha256:b8121de93047fd77c77de806bae9706e7d60de21c3bd5381a5db0167f94c6a48
+    # Grafana writes in several folders of its image, so its file system
+    # stays writable.
+    <<: *restricted
     mem_limit: 512m
+    memswap_limit: 512m
     cpus: 1.0
     restart: unless-stopped
     environment:
@@ -107,18 +155,28 @@ services:
     networks: [private]
 
   node-exporter:
-    image: prom/node-exporter:v1.9.0
+    image: prom/node-exporter:v1.9.0@sha256:c99d7ee4d12a38661788f60d9eca493f08584e2e544bbd3b3fca64749f86b848
+    <<: *restricted
+    read_only: true
     mem_limit: 128m
+    memswap_limit: 128m
     cpus: 0.25
     restart: unless-stopped
-    command: ["--path.rootfs=/host"]
+    # The second flag reads the results the server's own scripts report
+    # (deploy/ops/backup.sh writes backup.prom there after every run).
+    command:
+      - --path.rootfs=/host
+      - --collector.textfile.directory=/host/var/lib/bricksmela/metrics
     volumes: ["/:/host:ro,rslave"]
     pid: host
     networks: [private]
 
   postgres-exporter:
-    image: prometheuscommunity/postgres-exporter:v0.17.1
+    image: prometheuscommunity/postgres-exporter:v0.17.1@sha256:38606faa38c54787525fb0ff2fd6b41b4cfb75d455c1df294927c5f611699b17
+    <<: *restricted
+    read_only: true
     mem_limit: 128m
+    memswap_limit: 128m
     cpus: 0.25
     restart: unless-stopped
     # Its own role (bricksmela_monitor, a member of pg_monitor: it reads
@@ -133,8 +191,11 @@ services:
     networks: [private]
 
   redis-exporter:
-    image: oliver006/redis_exporter:v1.69.0
+    image: oliver006/redis_exporter:v1.69.0@sha256:dbd410eb9255016c9440b40b8fa18872fdf0e7972d06fc1df8d5b120d35efe05
+    <<: *restricted
+    read_only: true
     mem_limit: 128m
+    memswap_limit: 128m
     cpus: 0.25
     restart: unless-stopped
     # Its password file is JSON, {"<address>": "<password>"}, with the

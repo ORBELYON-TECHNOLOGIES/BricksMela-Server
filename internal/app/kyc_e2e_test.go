@@ -97,28 +97,48 @@ func TestEKYCCodeReady(t *testing.T) {
 
 	// e-KYC go-live mode: the verified publisher's listing goes live by itself...
 	e.Set(settings.GoLiveMode, "ekyc")
-	id1 := publishListing(t, e, owner, "Sunil Ghosh")
+	verifiedListing := publishListing(t, e, owner, "Sunil Ghosh")
 	e.RunJobs("listing.coverSync")
 	// ...and subscribers see the 'Verified ID' badge.
 	verifyWhatsApp(t, e, tenant, "9123456780")
 	buy(t, e, tenant, "tenant7")
-	det := tenant.Do(http.MethodGet, "/listings/"+id1, nil, "").Must(t, http.StatusOK)
+	det := tenant.Do(http.MethodGet, "/listings/"+verifiedListing, nil, "").Must(t, http.StatusOK)
 	if pub := det.Body["listing"].(map[string]any)["publisher"].(map[string]any); pub["idVerified"] != true {
 		t.Fatalf("badge: %v", pub)
+	}
+
+	// A name change takes the badge away until the ID is checked again: the
+	// check vouched for the old name. Before, the badge stayed under any
+	// new name.
+	owner.Do(http.MethodPost, "/auth/email/otp", map[string]any{"purpose": "confirm"}, apptest.Key()).Must(t, http.StatusNoContent)
+	owner.Do(http.MethodPatch, "/me", map[string]any{"fullName": "Somebody Else", "code": e.Mail.Code("owner@example.com")}, "").Must(t, http.StatusOK)
+	if k := owner.Do(http.MethodGet, "/me/kyc", nil, "").Must(t, http.StatusOK); k.Body["status"] != "failed" || k.Body["verifiedAt"] != nil {
+		t.Fatalf("e-KYC after a name change: %s", k.Raw)
+	}
+	if me := owner.Do(http.MethodGet, "/me", nil, "").Must(t, http.StatusOK); me.Body["idVerified"] == true {
+		t.Fatalf("the badge survived a name change: %s", me.Raw)
+	}
+	if det := tenant.Do(http.MethodGet, "/listings/"+verifiedListing, nil, "").Must(t, http.StatusOK); det.Body["listing"].(map[string]any)["publisher"].(map[string]any)["idVerified"] == true {
+		t.Fatalf("the listing still shows the badge: %s", det.Raw)
+	}
+	again := startKYC(t, owner)
+	e.Setu.Consent(again, "Somebody Else")
+	if k := owner.Do(http.MethodPost, "/me/kyc/check", nil, "").Must(t, http.StatusOK); k.Body["status"] != "verified" {
+		t.Fatalf("verifying again under the new name: %s", k.Raw)
 	}
 
 	// A publisher whose Aadhaar name differs is not verified, and in the
 	// e-KYC mode their listing waits for a moderator.
 	second := signUp(t, e, "owner", "rina@example.com", "Rina Das")
-	id2 := startKYC(t, second)
-	e.Setu.Consent(id2, "Somebody Else")
+	mismatchRequest := startKYC(t, second)
+	e.Setu.Consent(mismatchRequest, "Somebody Else")
 	// The app's check finishes it even if the browser never came back.
 	if k := second.Do(http.MethodPost, "/me/kyc/check", nil, "").Must(t, http.StatusOK); k.Body["status"] != "nameMismatch" {
 		t.Fatalf("name mismatch: %s", k.Raw)
 	}
-	listing2 := submitListing(t, e, second, "Rina Das", "9830098300")
+	waitingListing := submitListing(t, e, second, "Rina Das", "9830098300")
 	var autoAt *string
-	if err := e.App.D.Pool.QueryRow(context.Background(), `SELECT auto_live_at::text FROM moderation.queue WHERE listing_id = $1`, listing2).
+	if err := e.App.D.Pool.QueryRow(context.Background(), `SELECT auto_live_at::text FROM moderation.queue WHERE listing_id = $1`, waitingListing).
 		Scan(&autoAt); err != nil {
 		t.Fatal(err)
 	}
@@ -128,8 +148,8 @@ func TestEKYCCodeReady(t *testing.T) {
 
 	// A declined consent fails the request.
 	other := signUp(t, e, "owner", "other@example.com", "Amit Roy")
-	id3 := startKYC(t, other)
-	browserReturn(t, e, url.Values{"success": {"False"}, "id": {id3}, "errCode": {"user_denied"}})
+	declinedRequest := startKYC(t, other)
+	browserReturn(t, e, url.Values{"success": {"False"}, "id": {declinedRequest}, "errCode": {"user_denied"}})
 	if k := other.Do(http.MethodGet, "/me/kyc", nil, "").Must(t, http.StatusOK); k.Body["status"] != "failed" {
 		t.Fatalf("declined: %s", k.Raw)
 	}

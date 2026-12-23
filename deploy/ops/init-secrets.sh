@@ -42,6 +42,10 @@ make grafana_admin_password openssl rand -hex 16
 # passwords above.
 make db_owner_url printf 'postgres://bricksmela:%s@postgres:5432/bricksmela' "$(cat db_password)"
 make redis_url    printf 'redis://:%s@redis:6379/0' "$(cat redis_password)"
+# Redis reads the password of its default user from this file, as a SHA-256
+# hash, so the password is never on Redis's command line (docker-compose.yml).
+make redis_acl printf 'user default on #%s ~* &* +@all' \
+  "$(printf '%s' "$(cat redis_password)" | sha256sum | cut -d' ' -f1)"
 # The Redis metrics exporter reads its password from a JSON file keyed by the
 # address it scrapes (docker-compose.observability.yml).
 make redis_exporter.json printf '{"redis://redis:6379":"%s"}' "$(cat redis_password)"

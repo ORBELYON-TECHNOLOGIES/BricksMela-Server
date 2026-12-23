@@ -54,6 +54,7 @@ type Handlers struct {
 	Requests, Failures *atomic.Int64
 }
 
+// New builds the staff API on the modules it manages.
 func New(d *core.Deps, ident *identity.Service, listings *listing.Service, mod *moderation.Service, bill *billing.Service,
 	sup *support.Service, eng *engagement.Service, srch *search.Service) *Handlers {
 	return &Handlers{Service: Service{d: d}, ids: ident, listings: listings, mod: mod, billing: bill, support: sup, eng: eng,
@@ -169,7 +170,7 @@ func (h *Handlers) Mount(r chi.Router) {
 	r.With(h.may("content", "edit")).Post("/content/place-requests/{id}", httpx.H(h.handleDecidePlaceRequest))
 }
 
-// ---------------------------------------------------------------- auth
+// Auth
 
 func (h *Handlers) handleLogin(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
@@ -237,24 +238,69 @@ func (h *Handlers) handleMe(w http.ResponseWriter, r *http.Request) error {
 	return httpx.OK(w, st)
 }
 
-// write runs a staff write in a transaction with its audit entry; sensitive
-// writes require a fresh TOTP code.
-func (h *Handlers) write(ctx context.Context, feature, action, totp string, fn func(tx pgx.Tx, st *Staff) error) error {
+// write runs a staff write in a transaction with its audit entry.
+func (h *Handlers) write(ctx context.Context, feature, action string, fn func(tx pgx.Tx, st *Staff) error) error {
+	return h.staffWrite(ctx, feature, action, nil, fn)
+}
+
+// writeConfirmed is write for a sensitive change: it goes through only with
+// a fresh TOTP code from the staff member's authenticator.
+func (h *Handlers) writeConfirmed(ctx context.Context, feature, action, totp string, fn func(tx pgx.Tx, st *Staff) error) error {
+	return h.staffWrite(ctx, feature, action, &totp, fn)
+}
+
+// staffWrite checks the permission, then the TOTP code when the caller asks
+// for one, and runs the write. Whether a code is needed is decided by the
+// handler alone (totp is nil or not): nothing the client sends can stand
+// for "no code needed".
+func (h *Handlers) staffWrite(ctx context.Context, feature, action string, totp *string, fn func(tx pgx.Tx, st *Staff) error) error {
 	st, err := h.require(ctx, feature, action)
 	if err != nil {
 		return err
 	}
-	return db.Tx(ctx, h.d.Pool, func(tx pgx.Tx) error {
-		if totp != "-" {
-			if err := h.confirmTOTP(ctx, tx, st.ID, totp); err != nil {
-				return err
-			}
+	if totp == nil {
+		return db.Tx(ctx, h.d.Pool, func(tx pgx.Tx) error { return fn(tx, st) })
+	}
+	// The code is what stands between a stolen session and a sensitive
+	// change, so it cannot be tried without end: wrong codes count towards
+	// the lock that sign-in uses.
+	if wait, err := h.d.KV.Locked(ctx, totpLockKey+st.ID); err != nil {
+		return err
+	} else if wait > 0 {
+		return apperr.Retry(apperr.RateLimited, wait)
+	}
+	// Counted before the code is checked (kv.Guess), so codes sent together
+	// cannot outrun the limit.
+	n, ok, err := h.d.KV.Guess(ctx, totpLockKey+st.ID, totpLockAfter, totpLockWindow)
+	if err != nil {
+		return err
+	}
+	if !ok {
+		return apperr.Retry(apperr.RateLimited, totpLockWindow)
+	}
+	wrong := false
+	err = db.Tx(ctx, h.d.Pool, func(tx pgx.Tx) error {
+		if err := h.confirmTOTP(ctx, tx, st.ID, *totp); err != nil {
+			wrong = apperr.Is(err, apperr.InvalidCode)
+			return err
 		}
+		wrong = false
 		return fn(tx, st)
 	})
+	switch {
+	case wrong:
+		h.wrongConfirmation(ctx, st.ID, n)
+	case err == nil:
+		_ = h.d.KV.ClearFailures(ctx, totpLockKey+st.ID)
+	default:
+		// The code was right or could not be checked, and the change
+		// failed for another reason: not a wrong code.
+		_ = h.d.KV.Forgive(context.WithoutCancel(ctx), totpLockKey+st.ID)
+	}
+	return err
 }
 
-// ---------------------------------------------------------------- dashboard
+// Dashboard
 
 func (h *Handlers) handleDashboard(w http.ResponseWriter, r *http.Request) error {
 	if _, err := h.require(r.Context(), "dashboard", "view"); err != nil {
@@ -300,7 +346,7 @@ func (h *Handlers) handleDashboard(w http.ResponseWriter, r *http.Request) error
 			coalesce((SELECT extract(epoch FROM ($1 - min(submitted_at))) / 3600 FROM moderation.queue), 0)::int,
 			(SELECT count(*) FROM billing.entitlements WHERE status = 'active' AND ends_at > $1),
 			(SELECT count(*) FROM engagement.leads WHERE created_at >= $2),
-			(SELECT count(*) FROM billing.refunds WHERE status = 'due')`, now, ist.Date(now)).Scan(&queue, &oldest, &subs, &tags, &refunds); err != nil {
+			(SELECT count(*) FROM billing.refunds WHERE status IN ('due', 'failed'))`, now, ist.Date(now)).Scan(&queue, &oldest, &subs, &tags, &refunds); err != nil {
 		return err
 	}
 	rate := 0.0
@@ -312,7 +358,7 @@ func (h *Handlers) handleDashboard(w http.ResponseWriter, r *http.Request) error
 		"refundsPending": refunds, "errorRatePercent": float64(int(rate*100)) / 100})
 }
 
-// ---------------------------------------------------------------- moderation
+// Moderation
 
 type queueItem struct {
 	ID            string    `json:"id"`
@@ -452,16 +498,20 @@ func (h *Handlers) handleDecision(w http.ResponseWriter, r *http.Request) error 
 		Decision   string `json:"decision"`
 		ReasonCode string `json:"reasonCode"`
 		Message    string `json:"message"`
+		TOTP       string `json:"totp"`
 	}
 	if err := httpx.Decode(r, &in, 0); err != nil {
 		return err
 	}
+	// A ban is final wherever it is made from, so this one needs a fresh
+	// TOTP code as the ban on the Users screen does.
 	action := "approve"
+	var totp *string
 	if in.Decision == "banPublisher" {
-		action = "delete"
+		action, totp = "delete", &in.TOTP
 	}
 	id := chi.URLParam(r, "id")
-	err := h.write(r.Context(), "moderation", action, "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.staffWrite(r.Context(), "moderation", action, totp, func(tx pgx.Tx, st *Staff) error {
 		ban := func(ctx context.Context, tx pgx.Tx, userID, reason string) error {
 			if !st.Can("users", "delete") {
 				return apperr.New(apperr.Forbidden)
@@ -550,7 +600,7 @@ func (h *Handlers) handleDeclarationPDF(w http.ResponseWriter, r *http.Request) 
 	return httpx.OK(w, map[string]string{"url": url})
 }
 
-// ---------------------------------------------------------------- users
+// Users
 
 func (h *Handlers) handleUsers(w http.ResponseWriter, r *http.Request) error {
 	if _, err := h.require(r.Context(), "users", "view"); err != nil {
@@ -595,10 +645,11 @@ func (h *Handlers) handleSanction(w http.ResponseWriter, r *http.Request) error 
 	if err := httpx.Decode(r, &in, 0); err != nil {
 		return err
 	}
+	// A ban is final, so it needs a fresh TOTP code; other sanctions do not.
 	action := "edit"
-	totp := "-"
+	var totp *string
 	if in.Sanction == "ban" {
-		action, totp = "delete", in.TOTP
+		action, totp = "delete", &in.TOTP
 	}
 	if _, err := h.require(r.Context(), "users", action); err != nil {
 		return err
@@ -611,7 +662,7 @@ func (h *Handlers) handleSanction(w http.ResponseWriter, r *http.Request) error 
 	if !ids.Valid(id) {
 		return apperr.New(apperr.NotFound)
 	}
-	err := h.write(r.Context(), "users", action, totp, func(tx pgx.Tx, st *Staff) error {
+	err := h.staffWrite(r.Context(), "users", action, totp, func(tx pgx.Tx, st *Staff) error {
 		ctx := r.Context()
 		now := h.d.Now()
 		var err error
@@ -655,7 +706,7 @@ func (h *Handlers) handleResetSessions(w http.ResponseWriter, r *http.Request) e
 	if !ids.Valid(id) {
 		return apperr.New(apperr.NotFound)
 	}
-	err := h.write(r.Context(), "users", "edit", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "users", "edit", func(tx pgx.Tx, st *Staff) error {
 		if err := h.ids.RevokeAll(r.Context(), tx, id, "", "staffReset"); err != nil {
 			return err
 		}
@@ -687,7 +738,7 @@ func (h *Handlers) handleUserExport(w http.ResponseWriter, r *http.Request) erro
 	return httpx.NoContent(w)
 }
 
-// ---------------------------------------------------------------- tickets
+// Tickets
 
 func (h *Handlers) handleTickets(w http.ResponseWriter, r *http.Request) error {
 	if _, err := h.require(r.Context(), "tickets", "view"); err != nil {
@@ -713,7 +764,7 @@ func (h *Handlers) handleTicketReply(w http.ResponseWriter, r *http.Request) err
 		return err
 	}
 	id := chi.URLParam(r, "id")
-	err := h.write(r.Context(), "tickets", "edit", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "tickets", "edit", func(tx pgx.Tx, st *Staff) error {
 		if err := h.support.StaffReply(r.Context(), tx, st.ID, id, in.Message, in.Resolve); err != nil {
 			return err
 		}
@@ -725,7 +776,7 @@ func (h *Handlers) handleTicketReply(w http.ResponseWriter, r *http.Request) err
 	return httpx.NoContent(w)
 }
 
-// ---------------------------------------------------------------- refunds and payments
+// Refunds and payments
 
 func (h *Handlers) handleRefunds(w http.ResponseWriter, r *http.Request) error {
 	if _, err := h.require(r.Context(), "refunds", "view"); err != nil {
@@ -747,7 +798,7 @@ func (h *Handlers) handleApproveRefund(w http.ResponseWriter, r *http.Request) e
 	}
 	id := chi.URLParam(r, "id")
 	var staffID string
-	err := h.write(r.Context(), "refunds", "approve", in.TOTP, func(tx pgx.Tx, st *Staff) error {
+	err := h.writeConfirmed(r.Context(), "refunds", "approve", in.TOTP, func(tx pgx.Tx, st *Staff) error {
 		staffID = st.ID
 		if err := h.billing.ApproveRefund(r.Context(), tx, st.ID, id); err != nil {
 			return err
@@ -799,7 +850,7 @@ func (h *Handlers) handleReconciliation(w http.ResponseWriter, r *http.Request) 
 	return httpx.OK(w, map[string]any{"items": items})
 }
 
-// ---------------------------------------------------------------- prices and promo codes
+// Prices and promo codes
 
 func (h *Handlers) handlePrices(w http.ResponseWriter, r *http.Request) error {
 	if _, err := h.require(r.Context(), "prices", "view"); err != nil {
@@ -846,7 +897,7 @@ func (h *Handlers) handleSetPrice(w http.ResponseWriter, r *http.Request) error 
 		return apperr.Field("pricePaise", "The shown price must be at least the price.")
 	}
 	code := chi.URLParam(r, "code")
-	err := h.write(r.Context(), "prices", "edit", in.TOTP, func(tx pgx.Tx, st *Staff) error {
+	err := h.writeConfirmed(r.Context(), "prices", "edit", in.TOTP, func(tx pgx.Tx, st *Staff) error {
 		var version int
 		var price, shown int64
 		err := tx.QueryRow(r.Context(), `SELECT version, price_paise, shown_paise FROM billing.prices WHERE plan_code = $1 ORDER BY version DESC LIMIT 1 FOR UPDATE`,
@@ -944,7 +995,7 @@ func (h *Handlers) handleSavePromo(w http.ResponseWriter, r *http.Request) error
 	if in.PincodePrefixes == nil {
 		in.PincodePrefixes = []string{}
 	}
-	err := h.write(r.Context(), "promoCodes", "create", in.TOTP, func(tx pgx.Tx, st *Staff) error {
+	err := h.writeConfirmed(r.Context(), "promoCodes", "create", in.TOTP, func(tx pgx.Tx, st *Staff) error {
 		_, err := tx.Exec(r.Context(), `INSERT INTO billing.promo_codes (code, kind, value, starts_at, ends_at, total_limit, per_user_limit,
 				first_purchase_only, min_payable_paise, plan_codes, roles, city_pincode_prefixes, created_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
@@ -968,13 +1019,21 @@ func (h *Handlers) handleSavePromo(w http.ResponseWriter, r *http.Request) error
 
 func (h *Handlers) handlePausePromo(w http.ResponseWriter, r *http.Request) error {
 	var in struct {
-		Paused bool `json:"paused"`
+		Paused bool   `json:"paused"`
+		TOTP   string `json:"totp"`
 	}
 	if err := httpx.Decode(r, &in, 0); err != nil {
 		return err
 	}
 	code := strings.ToUpper(chi.URLParam(r, "code"))
-	err := h.write(r.Context(), "promoCodes", "edit", "-", func(tx pgx.Tx, st *Staff) error {
+	// Pausing stops a discount and needs no code, so that it is quick.
+	// Resuming gives the discount out again, as creating the code did, and
+	// needs a fresh TOTP code like that.
+	var totp *string
+	if !in.Paused {
+		totp = &in.TOTP
+	}
+	err := h.staffWrite(r.Context(), "promoCodes", "edit", totp, func(tx pgx.Tx, st *Staff) error {
 		tag, err := tx.Exec(r.Context(), `UPDATE billing.promo_codes SET paused = $2 WHERE code = $1`, code, in.Paused)
 		if err != nil {
 			return err
@@ -990,7 +1049,7 @@ func (h *Handlers) handlePausePromo(w http.ResponseWriter, r *http.Request) erro
 	return httpx.NoContent(w)
 }
 
-// ---------------------------------------------------------------- settings
+// Settings
 
 func (h *Handlers) handleSettings(w http.ResponseWriter, r *http.Request) error {
 	if _, err := h.require(r.Context(), "settings", "view"); err != nil {
@@ -1025,7 +1084,7 @@ func (h *Handlers) handleSetSetting(w http.ResponseWriter, r *http.Request) erro
 		return apperr.New(apperr.NotFound)
 	}
 	before := h.d.S().Value(key)
-	err := h.write(r.Context(), "settings", "edit", in.TOTP, func(tx pgx.Tx, st *Staff) error {
+	err := h.writeConfirmed(r.Context(), "settings", "edit", in.TOTP, func(tx pgx.Tx, st *Staff) error {
 		v, err := h.d.Settings.Save(r.Context(), tx, key, in.Value, st.ID, h.d.Now())
 		if err != nil {
 			return apperr.Field("value", err.Error())
@@ -1041,7 +1100,7 @@ func (h *Handlers) handleSetSetting(w http.ResponseWriter, r *http.Request) erro
 	return httpx.NoContent(w)
 }
 
-// ---------------------------------------------------------------- staff
+// Staff
 
 func (h *Handlers) handleStaffList(w http.ResponseWriter, r *http.Request) error {
 	if _, err := h.require(r.Context(), "staff", "view"); err != nil {
@@ -1082,7 +1141,7 @@ func (h *Handlers) handleSaveStaff(w http.ResponseWriter, r *http.Request) error
 	if in.ID == "" {
 		action = "create"
 	}
-	err := h.write(r.Context(), "staff", action, in.TOTP, func(tx pgx.Tx, st *Staff) error {
+	err := h.writeConfirmed(r.Context(), "staff", action, in.TOTP, func(tx pgx.Tx, st *Staff) error {
 		ctx := r.Context()
 		now := h.d.Now()
 		if in.ID == "" {
@@ -1205,7 +1264,7 @@ func (h *Handlers) handleAudit(w http.ResponseWriter, r *http.Request) error {
 	return httpx.OK(w, map[string]any{"items": items})
 }
 
-// ---------------------------------------------------------------- content
+// Content
 
 func (h *Handlers) handleFAQList(w http.ResponseWriter, r *http.Request) error {
 	if _, err := h.require(r.Context(), "content", "view"); err != nil {
@@ -1252,7 +1311,7 @@ func (h *Handlers) handleSaveFAQ(w http.ResponseWriter, r *http.Request) error {
 	} else if !ids.Valid(in.ID) {
 		return apperr.New(apperr.NotFound)
 	}
-	err := h.write(r.Context(), "content", action, "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "content", action, func(tx pgx.Tx, st *Staff) error {
 		_, err := tx.Exec(r.Context(), `INSERT INTO content.faq_articles (id, category, question, answer, published, updated_at) VALUES ($1, $2, $3, $4, $5, $6)
 			ON CONFLICT (id) DO UPDATE SET category = excluded.category, question = excluded.question, answer = excluded.answer,
 				published = excluded.published, updated_at = excluded.updated_at`, in.ID, in.Category, in.Question, in.Answer, in.Published, h.d.Now())
@@ -1272,7 +1331,7 @@ func (h *Handlers) handleDeleteFAQ(w http.ResponseWriter, r *http.Request) error
 	if !ids.Valid(id) {
 		return apperr.New(apperr.NotFound)
 	}
-	err := h.write(r.Context(), "content", "delete", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "content", "delete", func(tx pgx.Tx, st *Staff) error {
 		if _, err := tx.Exec(r.Context(), `DELETE FROM content.faq_articles WHERE id = $1`, id); err != nil {
 			return err
 		}
@@ -1307,7 +1366,7 @@ func (h *Handlers) handlePublishLegal(w http.ResponseWriter, r *http.Request) er
 		return apperr.Field("sections", "A title and at least one section are required.")
 	}
 	sections, _ := json.Marshal(in.Sections)
-	err := h.write(r.Context(), "content", "approve", in.TOTP, func(tx pgx.Tx, st *Staff) error {
+	err := h.writeConfirmed(r.Context(), "content", "approve", in.TOTP, func(tx pgx.Tx, st *Staff) error {
 		var version int
 		if err := tx.QueryRow(r.Context(), `SELECT coalesce(max(version), 0) + 1 FROM content.legal_documents WHERE type = $1`, in.Type).Scan(&version); err != nil {
 			return err
@@ -1335,7 +1394,7 @@ func (h *Handlers) handleWordList(w http.ResponseWriter, r *http.Request) error 
 	if err := httpx.Decode(r, &in, 256<<10); err != nil {
 		return err
 	}
-	err := h.write(r.Context(), "content", "edit", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "content", "edit", func(tx pgx.Tx, st *Staff) error {
 		if _, err := tx.Exec(r.Context(), `DELETE FROM content.word_lists WHERE kind = $1`, kind); err != nil {
 			return err
 		}
@@ -1366,7 +1425,7 @@ func (h *Handlers) handleReasonCodes(w http.ResponseWriter, r *http.Request) err
 	if err := httpx.Decode(r, &in, 0); err != nil {
 		return err
 	}
-	err := h.write(r.Context(), "content", "edit", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "content", "edit", func(tx pgx.Tx, st *Staff) error {
 		for i, it := range in.Items {
 			if it.Code == "" || len(it.Code) > 40 || text.Clean(it.Label) == "" || !contains(moderation.Decisions, it.Decision) || it.Decision == "approve" {
 				return apperr.Field("items", "Every reason needs a code, a label and a decision other than approve.")
@@ -1423,7 +1482,7 @@ func (h *Handlers) handleSaveLocality(w http.ResponseWriter, r *http.Request) er
 	} else if !ids.Valid(in.ID) {
 		return apperr.New(apperr.NotFound)
 	}
-	err := h.write(r.Context(), "content", action, "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "content", action, func(tx pgx.Tx, st *Staff) error {
 		ctx := r.Context()
 		now := h.d.Now()
 		// A new city is centred on its first locality, so city-wide searches
@@ -1486,7 +1545,7 @@ func contains(list []string, v string) bool {
 	return false
 }
 
-// ---------------------------------------------------------------- jobs
+// Jobs
 
 // SanctionExpiryArgs ends timed suspensions and restores the listings.
 type SanctionExpiryArgs struct{}
@@ -1496,6 +1555,7 @@ func (SanctionExpiryArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault}
 }
 
+// SanctionExpiryWorker runs SanctionExpiryArgs jobs.
 type SanctionExpiryWorker struct {
 	river.WorkerDefaults[SanctionExpiryArgs]
 	H *Handlers
@@ -1539,6 +1599,7 @@ func (ChallengeCleanupArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault}
 }
 
+// ChallengeCleanupWorker runs ChallengeCleanupArgs jobs.
 type ChallengeCleanupWorker struct {
 	river.WorkerDefaults[ChallengeCleanupArgs]
 	H *Handlers
@@ -1585,7 +1646,7 @@ func (h *Handlers) handleConfirmDuplicate(w http.ResponseWriter, r *http.Request
 		return err
 	}
 	id := chi.URLParam(r, "id")
-	err := h.write(r.Context(), "moderation", "approve", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "moderation", "approve", func(tx pgx.Tx, st *Staff) error {
 		if err := h.mod.ConfirmDuplicate(r.Context(), tx, id, in.Of); err != nil {
 			return err
 		}
@@ -1601,7 +1662,7 @@ func (h *Handlers) handleConfirmDuplicate(w http.ResponseWriter, r *http.Request
 // handleSeparate takes a listing out of its duplicate group.
 func (h *Handlers) handleSeparate(w http.ResponseWriter, r *http.Request) error {
 	id := chi.URLParam(r, "id")
-	err := h.write(r.Context(), "moderation", "approve", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "moderation", "approve", func(tx pgx.Tx, st *Staff) error {
 		if err := h.mod.Separate(r.Context(), tx, id); err != nil {
 			return err
 		}

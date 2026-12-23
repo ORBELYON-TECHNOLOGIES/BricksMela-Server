@@ -16,11 +16,11 @@ usage() {
 bm: BricksMela server command
 
 Every day
+  bm release                the newest code into service, in one command: fetches
+                            it, builds it and deploys it without downtime. The
+                            version is the VERSION file of the repository
   bm status                 what is in service, and whether it is healthy
   bm logs <service>         follow a service's log (Ctrl-C to stop)
-  bm update                 fetch the latest code from GitHub
-  bm build <version>        build the images of a version, for example 1.4.0
-  bm deploy <version>       put a built version into service, without downtime
   bm rollback               go back to the version before
   bm restart <service>      start one service afresh
   bm doctor                 what is ready and what is missing (changes nothing)
@@ -28,33 +28,47 @@ Every day
 
 First setup, in this order
   bm install                makes "bm" available from any folder
-  bm secrets                creates the server's own secrets
-  bm env init               creates the settings file; "bm env" shows it,
-                            "bm env set NAME VALUE" fills a setting
-  bm backup configure       asks for the R2 details of the backup buckets
-  bm build <version>
-  bm up data                starts PostgreSQL and Redis
-  bm backup init            creates the backup repository
-  bm migrate                creates the database tables
-  bm db roles               logins for the restricted database roles
-  bm secret <name>          stores a provider key or certificate ("bm secret" lists them)
-  bm deploy <version>       starts the API, the worker and Nginx
-  bm firewall apply         lets only Cloudflare reach port 443
-  bm alerts telegram        where alerts are sent ("bm alerts test" sends one)
-  bm up monitoring          starts metrics, logs, traces and alerts
+  bm release                stops at the pre-flight check and lists what only
+                            you can give; each has its command:
+    bm backup configure       the R2 details of the backup buckets
+    bm env set NAME VALUE     a setting ("bm env" shows them all)
+    bm secret <name>          a provider key or certificate ("bm secret" lists them)
+    bm alerts telegram        where alerts are sent ("bm alerts test" sends one)
+    bm alerts heartbeat       pings an outside check, which tells you when this server stops
+  bm release                again: it builds, starts the database, creates the
+                            backup repository and its schedule, the tables and
+                            the database logins, closes port 443 to all but
+                            Cloudflare, deploys and starts monitoring
   bm backup full            first full backup
-  bm backup schedule        weekly, daily and monthly backups from now on
+  bm secrets export         the encrypted copy to keep off the server
   bm admin create <email> "<full name>"    a Super Admin account
   bm pincodes <file.csv>    loads the India Post PIN code directory
+
+The steps of a release, one at a time
+  bm update                 fetch the latest code from GitHub
+  bm secrets                create the server's own secrets that are missing
+  bm env init               create the settings file
+  bm build                  build the images of the checked-out version
+  bm up data                start PostgreSQL and Redis
+  bm backup init            create the backup repository
+  bm backup schedule        weekly, daily and monthly backups
+  bm migrate                create or update the database tables
+  bm db roles               logins for the restricted database roles
+  bm firewall apply         let only Cloudflare reach port 443
+  bm deploy                 start the version in service afresh, without
+                            downtime, after a secret or a setting changed
+                            ("bm deploy <version>" names another built version)
+  bm up monitoring          start metrics, logs, traces and alerts
 
 Less often
   bm secrets export         one encrypted file of the secrets, certificates and
                             settings, to keep off the server (after any change)
   bm secrets restore <file> unpacks such a file on a new server
-  bm backup info | full | diff | monthly
+  bm backup info | check | full | diff | monthly
   bm migrate down-to <schema version>      undoes migrations (drops what they added)
   bm db roles --rotate      new passwords for the database roles
   bm firewall status | show | remove
+  bm restore-drill --drill-server [time]   restore test, on a drill server only
   bm stop <service>...      stops services
   bm ps                     every container and its state
   bm psql                   SQL prompt as the owner of the database
@@ -84,7 +98,7 @@ task="${1:-help}"
 case "$task" in
   help|-h|--help) usage ;;
 
-  # ---- Tasks with a script of their own ------------------------------------
+  # Tasks with a script of their own
   doctor)   run doctor.sh "$@" ;;
   secrets)
     case "${1:-}" in
@@ -95,46 +109,49 @@ case "$task" in
   secret)   run set-secret.sh "$@" ;;
   alerts)   run alerts.sh "$@" ;;
   env)      run env.sh "$@" ;;
+  release)  run release.sh "$@" ;;
   build)    run build-images.sh "$@" ;;
   deploy)   run deploy.sh "$@" ;;
   rollback) run deploy.sh --rollback ;;
   status)   run status.sh "$@" ;;
   backup)   run backup.sh "$@" ;;
   firewall) run firewall-cloudflare.sh "$@" ;;
+  restore-drill) run restore-drill.sh "$@" ;;
   db)
     [[ "${1:-}" == roles ]] || die "usage: bm db roles [--rotate]"
     shift
     run db-roles.sh "$@"
     ;;
 
-  # ---- The server itself ---------------------------------------------------
+  # The server itself
   install)
     require_root install
     printf '#!/bin/sh\n# Written by "bm install": starts the bm command of the checkout.\nexec /bin/bash %q "$@"\n' "$SELF" \
       > /usr/local/bin/bm
     chmod 755 /usr/local/bin/bm
-    install -m 755 -o root -g root "$OPS_DIR/bm-verify.sh" /usr/local/sbin/bm-verify
+    # Root's copies of the scripts its timers run, and of the status report.
+    refresh_root_scripts
     mkdir -p "$STATE_DIR"
     ok "bm is installed: type  bm help  from any folder"
     ;;
   update)
     refuse_root
     before="$(repo_commit)"
-    git -C "$REPO_DIR" pull --ff-only
+    update_code
     after="$(repo_commit)"
     if [[ "$before" == "$after" ]]; then
       ok "already up to date (commit $after)"
     else
       ok "updated from $before to $after"
-      echo "    Nothing in service has changed. Next:  bm build <new version>  then  bm deploy <new version>"
-      cmp -s "$OPS_DIR/bm-verify.sh" /usr/local/sbin/bm-verify || echo "    The status report changed too:  bm install"
+      echo "    Nothing in service has changed. Put it into service:  bm release"
+      root_scripts_current || echo "    The scripts root runs changed too. The release refreshes them; without one:  bm install"
     fi
     ;;
   verify)
-    exec sudo /usr/local/sbin/bm-verify
+    exec sudo "$VERIFY_COMMAND"
     ;;
 
-  # ---- Starting and stopping -----------------------------------------------
+  # Starting and stopping
   up)
     require_docker up "$@"
     case "${1:-}" in
@@ -143,19 +160,37 @@ case "$task" in
         step "Starting PostgreSQL and Redis"
         compose up -d --wait "${data_services[@]}"
         ok "PostgreSQL and Redis are healthy"
-        echo "    First time?  bm backup init   then   bm migrate"
+        hint "First time?  bm backup init   then   bm migrate"
         ;;
       monitoring)
         bash "$OPS_DIR/doctor.sh" monitoring --quiet || die "the pre-flight check failed: nothing was started"
         step "Starting the monitoring services"
-        compose up -d "${monitoring_services[@]}"
-        ok "started; Grafana listens on 127.0.0.1:3000 and Jaeger on 127.0.0.1:16686 only"
+        # A container keeps the configuration files it was started with. When
+        # one of them changed since the last start, every monitoring service
+        # is started afresh; otherwise only what is not running, or what the
+        # Compose file defines differently now.
+        # The file that says where alerts go must keep the Heartbeat alert
+        # away from the chat (ops/alerts.sh, "sync"). It belongs to the
+        # admin user, so it is written as that user.
+        as_owner bash "$OPS_DIR/alerts.sh" sync
+        stamp="$(cat "$DEPLOY_DIR"/observability/* "$SECRETS_DIR/alertmanager.yml" | sha256sum | cut -d' ' -f1)"
+        mkdir -p "$STATE_DIR"
+        if [[ "$stamp" == "$(cat "$STATE_DIR/monitoring.stamp" 2>/dev/null || true)" ]]; then
+          compose up -d "${monitoring_services[@]}"
+        else
+          compose up -d --force-recreate "${monitoring_services[@]}"
+          printf '%s\n' "$stamp" > "$STATE_DIR/monitoring.stamp"
+        fi
+        ok "started; Grafana listens on 127.0.0.1:3000, Jaeger on 127.0.0.1:16686 and the log search on 127.0.0.1:9428 only"
+        if ! grep -q 'webhook_configs' "$SECRETS_DIR/alertmanager.yml"; then
+          echo "    No outside heartbeat yet: if this server stops, nothing tells you.  bm alerts heartbeat"
+        fi
         if [[ -z "$(release_current)" ]]; then
           echo "    Nothing is deployed yet, so the alerts ApiDown and WorkerDown will arrive in"
-          echo "    a few minutes and repeat every 4 hours until: bm deploy <version>"
+          echo "    a few minutes and repeat every 4 hours until: bm release"
         fi
         ;;
-      *) die "usage: bm up data | bm up monitoring   (the application is started by: bm deploy <version>)" ;;
+      *) die "usage: bm up data | bm up monitoring   (the application is started by: bm release)" ;;
     esac
     ;;
   restart)
@@ -188,7 +223,7 @@ case "$task" in
     compose logs --tail 100 --follow "$@"
     ;;
 
-  # ---- The database --------------------------------------------------------
+  # The database
   migrate)
     require_docker migrate "$@"
     deploy_lock

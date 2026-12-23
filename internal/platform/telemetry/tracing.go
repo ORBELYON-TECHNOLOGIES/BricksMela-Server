@@ -17,11 +17,11 @@ import (
 )
 
 // SetupTracing sends traces to an OTLP/HTTP endpoint (Jaeger v2, for
-// example http://jaeger:4318). Every span is exported: which traces are
-// kept - 10% of requests, every error and every slow request (OBS-01) - is
-// decided by Jaeger's tail sampling, because only the end of a request shows
-// whether it failed or was slow. Without an endpoint tracing is off. Spans
-// carry routes and status codes only, never personal data (SEC-12).
+// example http://jaeger:4318). Every span is exported. Which traces are kept
+// (10% of requests, every error and every slow request, OBS-01) is decided
+// by Jaeger's tail sampling, because only the end of a request shows whether
+// it failed or was slow. Without an endpoint tracing is off. Spans carry
+// routes and status codes only, never personal data (SEC-12).
 func SetupTracing(ctx context.Context, endpoint, service, version string) (func(context.Context) error, error) {
 	if endpoint == "" {
 		return func(context.Context) error { return nil }, nil
@@ -84,12 +84,12 @@ func Middleware(m *Metrics) func(http.Handler) http.Handler {
 				m.Observe(r.Method, route, sw.status, time.Since(start))
 			}
 			if span := trace.SpanFromContext(r.Context()); span.IsRecording() && route != "" {
-				span.SetName(r.Method + " " + route)
+				span.SetName(MethodLabel(r.Method) + " " + route)
 				span.SetAttributes(attribute.String("http.route", route))
 			}
 		})
 		traced := otelhttp.NewHandler(measured, "http",
-			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return r.Method }),
+			otelhttp.WithSpanNameFormatter(func(_ string, r *http.Request) string { return MethodLabel(r.Method) }),
 			otelhttp.WithFilter(func(r *http.Request) bool { return r.URL.Path != "/healthz" && r.URL.Path != "/readyz" }))
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			traced.ServeHTTP(w, scrubbed(r))

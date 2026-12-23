@@ -93,6 +93,16 @@ func TestStaffSignInPermissionsAndAudit(t *testing.T) {
 	if r := super.c.Do(http.MethodPatch, "/settings/fairUse.tagsPerDay", map[string]any{"value": 25}, ""); r.Code() != "INVALID_CODE" {
 		t.Fatalf("setting without totp: %s", r.Raw)
 	}
+	// Nothing the client sends stands for "no code needed": "-" was once
+	// read that way and let a sensitive change through without a code.
+	for _, code := range []string{"-", " ", "000000"} {
+		if r := super.c.Do(http.MethodPatch, "/settings/fairUse.tagsPerDay", map[string]any{"value": 25, "totp": code}, ""); r.Code() != "INVALID_CODE" {
+			t.Fatalf("setting with the code %q: %s", code, r.Raw)
+		}
+	}
+	if cfg := e.Client("/v1").Do(http.MethodGet, "/config", nil, "").Must(t, http.StatusOK); cfg.Body["fairUse"].(map[string]any)["tags"].(float64) == 25 {
+		t.Fatalf("a setting was changed without a code: %s", cfg.Raw)
+	}
 	if r := super.c.Do(http.MethodPatch, "/settings/fairUse.tagsPerDay", map[string]any{"value": 99999, "totp": super.totp(e)}, ""); r.Code() != "VALIDATION_ERROR" {
 		t.Fatalf("out-of-range setting: %s", r.Raw)
 	}
@@ -224,10 +234,12 @@ func TestModerationRejectRefundAndBan(t *testing.T) {
 	super.c.Do(http.MethodPost, "/users/"+userID(t, e, "broker@example.com")+"/sanction", map[string]any{"sanction": "ban",
 		"reason": "Repeated fraud", "totp": super.totp(e)}, apptest.Key()).Must(t, http.StatusNoContent)
 	owner.Do(http.MethodGet, "/me", nil, "").Must(t, http.StatusUnauthorized)
-	again := e.Client("/v1").Do(http.MethodPost, "/auth/email/otp", map[string]any{"purpose": "signUp", "role": "owner",
-		"email": "broker@example.com", "fullName": "Bikash Roy", "ageConfirmed": true, "termsAccepted": true}, apptest.Key())
-	if again.Code() != "EMAIL_IN_USE" {
-		t.Fatalf("banned email signed up again: %s", again.Raw)
+	// The request is answered like any other; no code and no email go out.
+	sent := len(e.Mail.Sent)
+	e.Client("/v1").Do(http.MethodPost, "/auth/email/otp", map[string]any{"purpose": "signUp", "role": "owner",
+		"email": "broker@example.com", "fullName": "Bikash Roy", "ageConfirmed": true, "termsAccepted": true}, apptest.Key()).Must(t, http.StatusNoContent)
+	if len(e.Mail.Sent) != sent {
+		t.Fatalf("a banned email asked to sign up again and was sent: %s", e.Mail.Sent[len(e.Mail.Sent)-1].Subject)
 	}
 }
 
@@ -334,5 +346,50 @@ func TestPlanProvidersAndContentScreens(t *testing.T) {
 	sug := e.Client("/v1").Do(http.MethodGet, "/locations/suggest?q=rajarhat", nil, "").Must(t, http.StatusOK)
 	if len(sug.Body["items"].([]any)) == 0 {
 		t.Fatalf("alias not suggested: %s", sug.Raw)
+	}
+}
+
+// TestConfirmationCodeCannotBeGuessed covers the authenticator code that
+// confirms a sensitive staff change. Someone holding a stolen session does
+// not have it and can only guess: after ten wrong codes no code is accepted,
+// the session is ended, and the attempt is in the audit log.
+//
+// Before, wrong codes were not counted at all: a signed-in session could try
+// every six-digit code.
+func TestConfirmationCodeCannotBeGuessed(t *testing.T) {
+	e := apptest.New(t)
+	ctx := context.Background()
+	super := staff(t, e, "owner@bricksmela.com", "Owner Account", true, nil)
+	change := func(code string) *apptest.Response {
+		return super.c.Do(http.MethodPatch, "/settings/fairUse.tagsPerDay", map[string]any{"value": 25, "totp": code}, "")
+	}
+	// A few slips followed by the right code are forgiven.
+	for range 9 {
+		if r := change("000000"); r.Code() != "INVALID_CODE" {
+			t.Fatalf("a wrong code: %s", r.Raw)
+		}
+	}
+	change(super.totp(e)).Must(t, http.StatusNoContent)
+	for range 9 {
+		if r := change("000000"); r.Code() != "INVALID_CODE" {
+			t.Fatalf("a wrong code after a right one: %s", r.Raw)
+		}
+	}
+	super.c.Do(http.MethodGet, "/me", nil, "").Must(t, http.StatusOK)
+
+	// The tenth wrong code in a row ends the session.
+	if r := change("000000"); r.Code() != "INVALID_CODE" {
+		t.Fatalf("the tenth wrong code: %s", r.Raw)
+	}
+	super.c.Do(http.MethodGet, "/me", nil, "").Must(t, http.StatusUnauthorized)
+	var audited int
+	if err := e.App.D.Pool.QueryRow(ctx, `SELECT count(*) FROM admin.audit_log WHERE action = 'staff.confirmationLocked'`).Scan(&audited); err != nil || audited != 1 {
+		t.Fatalf("audit entries for the ended session: %d (%v)", audited, err)
+	}
+	// Signing in again waits for the lock too, even with the right code.
+	c := e.Client("/admin/v1")
+	ch := c.Do(http.MethodPost, "/auth/login", map[string]string{"email": "owner@bricksmela.com", "password": super.password}, "").Must(t, http.StatusOK)
+	if r := c.Do(http.MethodPost, "/auth/totp", map[string]string{"challenge": ch.Body["challenge"].(string), "code": super.totp(e)}, ""); r.Status != http.StatusTooManyRequests {
+		t.Fatalf("sign-in during the lock: %d %s", r.Status, r.Raw)
 	}
 }

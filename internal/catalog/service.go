@@ -16,13 +16,16 @@ import (
 	"bricksmela/backend/internal/platform/text"
 )
 
+// Service serves the app configuration, the form lists and the locations.
 type Service struct {
 	d   *core.Deps
 	Loc *Locations
 }
 
+// New builds the catalog module on the shared location dictionary.
 func New(d *core.Deps, loc *Locations) *Service { return &Service{d: d, Loc: loc} }
 
+// Mount registers the configuration, catalog and location routes.
 func (s *Service) Mount(r chi.Router) {
 	r.Get("/config", httpx.H(s.handleConfig))
 	r.Get("/catalog/categories", httpx.H(s.handleCategories))
@@ -92,12 +95,16 @@ func (s *Service) handleConfig(w http.ResponseWriter, r *http.Request) error {
 	// Force update applies to this client's version only.
 	min := s.d.S().String(settings.MinAppVersion)
 	cfg["forceUpdate"] = s.d.S().Bool(settings.ForceUpdate) && versionBelow(httpx.ClientOf(r.Context()).Version, min)
-	httpx.Public(w, time.Minute)
+	// The answer depends on the client's version, so only the client keeps
+	// it: a shared cache would give one version's answer to another.
+	w.Header().Set("Cache-Control", "private, max-age=60")
+	w.Header().Add("Vary", "X-Client-Version")
 	httpx.WriteJSON(w, http.StatusOK, cfg)
 	return nil
 }
 
-// versionBelow compares dotted versions ("1.2.10+34" < "1.3.0"); an unknown
+// versionBelow compares dotted versions part by part as numbers, so "1.0.9"
+// is below "1.0.10", and ignores the build number after "+". An unknown
 // client version is never forced.
 func versionBelow(v, min string) bool {
 	if v == "" || min == "" {

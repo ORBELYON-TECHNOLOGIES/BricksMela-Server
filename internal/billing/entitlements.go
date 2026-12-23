@@ -1,6 +1,7 @@
-// Package billing is plans, prices, promo codes, orders, payments
-// (Razorpay and Google Play), entitlements, GST invoices, credit notes and
-// refunds (section 4, PLAN, PAY). Every amount is decided here in paise.
+// Package billing is plans, prices, promo codes, orders, payments (the
+// payment gateway in service and Google Play), entitlements, GST invoices,
+// credit notes and refunds (section 4, PLAN, PAY). Every amount is decided
+// here in paise.
 package billing
 
 import (
@@ -36,6 +37,7 @@ type Entitlements struct {
 	now func() time.Time
 }
 
+// NewEntitlements returns an Entitlements that reads the time from now.
 func NewEntitlements(now func() time.Time) *Entitlements { return &Entitlements{now: now} }
 
 // Get returns the user's entitlement for audience, or nil. A plan whose end

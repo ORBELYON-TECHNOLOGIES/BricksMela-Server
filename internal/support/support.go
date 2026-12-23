@@ -29,13 +29,17 @@ import (
 	"bricksmela/backend/internal/platform/text"
 )
 
+// Service is the support module: help articles, legal documents, tickets and
+// Download my data.
 type Service struct {
 	d   *core.Deps
 	ids *identity.Service
 }
 
+// New builds the support module.
 func New(d *core.Deps, ident *identity.Service) *Service { return &Service{d: d, ids: ident} }
 
+// Mount registers the help, legal and support routes.
 func (s *Service) Mount(r chi.Router) {
 	r.Get("/help/faq", httpx.H(s.handleFAQ))
 	r.Get("/legal/{type}", httpx.H(s.handleLegal))
@@ -47,8 +51,9 @@ func (s *Service) Mount(r chi.Router) {
 	r.Post("/me/data-export", httpx.H(s.handleExport))
 }
 
-// ---------------------------------------------------------------- FAQ and legal
+// FAQ and legal
 
+// FAQ is one published help article.
 type FAQ struct {
 	ID       string `json:"id"`
 	Category string `json:"category"`
@@ -56,6 +61,7 @@ type FAQ struct {
 	Answer   string `json:"answer"`
 }
 
+// FAQ returns the published help articles, or only those that contain q.
 func (s *Service) FAQ(ctx context.Context, q string) ([]FAQ, error) {
 	q = strings.TrimSpace(q)
 	if text.Len(q) > 100 {
@@ -120,7 +126,7 @@ func (s *Service) handleLegal(w http.ResponseWriter, r *http.Request) error {
 	return nil
 }
 
-// ---------------------------------------------------------------- tickets
+// Tickets
 
 // Category is a ticket category staff edit without a release (section 21).
 type Category struct {
@@ -162,6 +168,7 @@ type Ticket struct {
 	Source        string     `json:"-"` // app, email (SUP-02)
 }
 
+// Message is one message of a ticket's conversation.
 type Message struct {
 	Text      string    `json:"text"`
 	At        time.Time `json:"at"`
@@ -173,8 +180,9 @@ type Message struct {
 const ReopenWindow = 7 * 24 * time.Hour
 
 // The ticket list, by who asks. Each filter is its own statement: one
-// statement with "($1 = ” OR t.user_id = $1)" reads the whole table once it
-// is prepared, because the planner can no longer tell which branch applies.
+// statement with "(t.user_id = $1 OR $1 is empty)" reads the whole table
+// once it is prepared, because the planner can no longer tell which branch
+// applies.
 const (
 	ticketColumns = `SELECT t.id::text, t.category, coalesce(c.label, t.category), t.status, t.created_at, t.resolved_at,
 			coalesce(t.user_id::text, ''), coalesce(u.full_name, t.email), t.source
@@ -468,7 +476,7 @@ func (s *Service) handleReply(w http.ResponseWriter, r *http.Request) error {
 	return httpx.OK(w, t)
 }
 
-// ---------------------------------------------------------------- Download my data
+// Download my data
 
 // ExportArgs prepares a ZIP of the user's data.
 type ExportArgs struct {

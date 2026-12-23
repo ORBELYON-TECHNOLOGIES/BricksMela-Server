@@ -270,6 +270,7 @@ type Locations struct {
 	cur  atomic.Pointer[Dictionary]
 }
 
+// NewLocations returns Locations with an empty dictionary; Load fills it.
 func NewLocations(pool *pgxpool.Pool) *Locations {
 	l := &Locations{pool: pool}
 	l.cur.Store(build(nil, ""))

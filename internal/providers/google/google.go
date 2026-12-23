@@ -30,6 +30,7 @@ type IDTokens struct {
 	audiences []string
 }
 
+// NewIDTokens verifies Google sign-in ID tokens issued to one of audiences.
 func NewIDTokens(audiences []string, client *http.Client) *IDTokens {
 	return &IDTokens{v: jwt.NewVerifier("https://www.googleapis.com/oauth2/v3/certs", client, nil), audiences: audiences}
 }
@@ -65,6 +66,7 @@ type AppCheck struct {
 	project string
 }
 
+// NewAppCheck verifies Firebase App Check tokens of the project.
 func NewAppCheck(projectNumber string, client *http.Client) *AppCheck {
 	return &AppCheck{v: jwt.NewVerifier("https://firebaseappcheck.googleapis.com/v1/jwks", client, nil), project: projectNumber}
 }
@@ -93,6 +95,10 @@ func TokenSource(ctx context.Context, credentialsJSON []byte, scopes ...string) 
 	if len(credentialsJSON) == 0 {
 		return nil, errors.New("google: no service account configured")
 	}
+	// Tokens are fetched with a bounded client: the fetch happens under the
+	// token source's lock, and one that never returned would hold up every
+	// push message and Google Play check behind it.
+	ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{Timeout: 15 * time.Second})
 	creds, err := googleoauth.CredentialsFromJSONWithType(ctx, credentialsJSON, googleoauth.ServiceAccount, scopes...)
 	if err != nil {
 		return nil, errors.New("google: invalid service account")

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strconv"
 	"time"
 
@@ -33,6 +34,7 @@ func (ExpireArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, UniqueOpts: river.UniqueOpts{ByPeriod: 50 * time.Second}}
 }
 
+// ExpireWorker runs ExpireArgs jobs.
 type ExpireWorker struct {
 	river.WorkerDefaults[ExpireArgs]
 	S *Service
@@ -105,6 +107,7 @@ type RemindArgs struct{}
 func (RemindArgs) Kind() string                 { return "billing.remind" }
 func (RemindArgs) InsertOpts() river.InsertOpts { return river.InsertOpts{Queue: jobs.QueueDefault} }
 
+// RemindWorker runs RemindArgs jobs.
 type RemindWorker struct {
 	river.WorkerDefaults[RemindArgs]
 	S *Service
@@ -179,13 +182,14 @@ func (ReconcileArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, UniqueOpts: river.UniqueOpts{ByPeriod: 5 * time.Minute}}
 }
 
+// ReconcileWorker runs ReconcileArgs jobs.
 type ReconcileWorker struct {
 	river.WorkerDefaults[ReconcileArgs]
 	S *Service
 }
 
-// Timeout: a run makes one gateway call per unpaid order, far past River's
-// one-minute default for a job.
+// Timeout allows a run eight minutes: it makes one gateway call per unpaid
+// order, far past River's one-minute default for a job.
 func (w *ReconcileWorker) Timeout(*river.Job[ReconcileArgs]) time.Duration { return 8 * time.Minute }
 
 const (
@@ -304,6 +308,7 @@ func (DuplicateRefundArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, MaxAttempts: 12}
 }
 
+// DuplicateRefundWorker runs DuplicateRefundArgs jobs.
 type DuplicateRefundWorker struct {
 	river.WorkerDefaults[DuplicateRefundArgs]
 	S *Service
@@ -319,6 +324,30 @@ func refundRef(prefix string, parts ...string) string {
 	}
 	return prefix + "_" + hex.EncodeToString(h.Sum(nil))[:32]
 }
+
+// refundReference is the reference a refund is made under at the gateway.
+// The same reference always finds the same refund there, which is what makes
+// a repeated attempt safe. A refund the gateway accepted and then did not
+// pay (previous holds its ID) has to be made anew, so its reference includes
+// that ID: without it the gateway would answer with the unpaid refund again.
+func refundReference(prefix string, previous *string, parts ...string) string {
+	if previous != nil && *previous != "" {
+		parts = append(parts, *previous)
+	}
+	return refundRef(prefix, parts...)
+}
+
+// refundCallTimeout bounds the gateway calls of one refund approval. They
+// are made inside the approval's transaction (the second factor, the refund
+// and its bookkeeping stand or fall together), which holds a database
+// connection and the locks on the refund and its order for as long as the
+// gateway takes to answer. Approvals are rare and for staff only; this
+// keeps one slow gateway from holding those locks for long, and ends the
+// call before PostgreSQL would end the waiting transaction itself (the pool
+// sets idle_in_transaction_session_timeout to 30 seconds). An approval cut
+// short this way changes nothing and can be made again: the reference finds
+// a refund the gateway did make.
+const refundCallTimeout = 20 * time.Second
 
 func (w *DuplicateRefundWorker) Work(ctx context.Context, job *river.Job[DuplicateRefundArgs]) error {
 	s := w.S
@@ -402,6 +431,7 @@ func (CancelSubscriptionArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, MaxAttempts: 12}
 }
 
+// CancelSubscriptionWorker runs CancelSubscriptionArgs jobs.
 type CancelSubscriptionWorker struct {
 	river.WorkerDefaults[CancelSubscriptionArgs]
 	S *Service
@@ -417,13 +447,20 @@ func (w *CancelSubscriptionWorker) Work(ctx context.Context, job *river.Job[Canc
 	}
 	err := gw.CancelSubscription(ctx, job.Args.SubscriptionID)
 	var pe *payments.ProviderError
-	if errors.As(err, &pe) && pe.Status == 400 {
-		return nil // already cancelled or completed
+	if errors.As(err, &pe) {
+		switch pe.Status {
+		case http.StatusBadRequest, http.StatusNotFound, http.StatusConflict, http.StatusUnprocessableEntity:
+			// The gateway has no mandate left to cancel: it was cancelled
+			// already, it has completed, or it was never approved. Asking
+			// again gives the same answer.
+			slog.InfoContext(ctx, "mandate not cancelled: none in force at the gateway", "status", pe.Status)
+			return nil
+		}
 	}
 	return err
 }
 
-// ---------------------------------------------------------------- refunds (BR-17)
+// Refunds (BR-17)
 
 // RefundCheck runs after a rejection: a publisher plan is refunded in full
 // (with a credit note) only if every listing submitted under it was rejected
@@ -472,10 +509,12 @@ type Refund struct {
 	RequestedAt time.Time `json:"requestedAt"`
 }
 
+// Refunds lists the refunds for staff: those still due first, then the
+// newest, at most 500.
 func (s *Service) Refunds(ctx context.Context) ([]Refund, error) {
 	rows, err := s.d.Pool.Query(ctx, `SELECT r.id::text, u.full_name, o.plan_code, r.amount_paise, r.status, r.requested_at
 		FROM billing.refunds r JOIN billing.orders o ON o.id = r.order_id JOIN identity.users u ON u.id = r.user_id
-		ORDER BY (r.status = 'due') DESC, r.requested_at DESC LIMIT 500`)
+		ORDER BY (r.status IN ('due', 'failed')) DESC, r.requested_at DESC LIMIT 500`)
 	if err != nil {
 		return nil, err
 	}
@@ -509,8 +548,90 @@ func (s *Service) refundNotMade(ctx context.Context, refundID, gateway string, e
 	return &RefundNotMade{err: providerError(err)}
 }
 
+// refundNotPaid handles a refund that the gateway accepted and later did not
+// pay (it reports the refund cancelled or failed). Our records said paid and
+// the buyer had been told the money was on its way. The refund goes back to
+// the Finance queue as failed, the ledger takes the amount back, and the
+// alert on failed refunds fires. Approving it again makes a new refund at
+// the gateway (refundReference). A refund that was not paid is never left
+// looking paid.
+func (s *Service) refundNotPaid(ctx context.Context, gateway, gatewayRefundID, paymentID string) error {
+	if gatewayRefundID == "" {
+		return nil
+	}
+	changed := false
+	err := db.Tx(ctx, s.d.Pool, func(tx pgx.Tx) error {
+		changed = false
+		now := s.d.Now()
+		var refundID, orderID, state string
+		var amount int64
+		var duplicate *string
+		err := tx.QueryRow(ctx, `SELECT r.id::text, r.order_id::text, r.amount_paise, r.provider_payment_id, o.state
+			FROM billing.refunds r JOIN billing.orders o ON o.id = r.order_id
+			WHERE r.provider_refund_id = $1 AND r.status = 'paid' AND coalesce(o.gateway, $2) = $2
+			FOR UPDATE OF r`, gatewayRefundID, gateway).Scan(&refundID, &orderID, &amount, &duplicate, &state)
+		switch {
+		case err == nil:
+			// A refund staff approved: of an order, or of one duplicate payment.
+			kind := "refund"
+			if duplicate != nil {
+				kind = "duplicateRefund"
+				if _, err := tx.Exec(ctx, `UPDATE billing.payments SET status = 'duplicateReview' WHERE provider = $1
+					AND provider_payment_id = $2 AND status = 'refundPending'`, gateway, *duplicate); err != nil {
+					return err
+				}
+			}
+			if _, err := tx.Exec(ctx, `UPDATE billing.refunds SET status = 'failed', updated_at = $2 WHERE id = $1`, refundID, now); err != nil {
+				return err
+			}
+			if err := s.ledger(ctx, tx, orderID, kind, amount, "not paid: "+gatewayRefundID); err != nil {
+				return err
+			}
+		case errors.Is(err, pgx.ErrNoRows):
+			// An automatic refund of a duplicate payment has no refund of
+			// its own in the queue yet: the payment waits for it. It gets
+			// one now, already marked as not paid.
+			if paymentID == "" {
+				return nil
+			}
+			err := tx.QueryRow(ctx, `UPDATE billing.payments p SET status = 'duplicateReview' FROM billing.orders o
+				WHERE o.id = p.order_id AND p.provider = $1 AND p.provider_payment_id = $2 AND p.status = 'refundPending'
+				RETURNING p.order_id::text, p.amount_paise, o.state`, gateway, paymentID).Scan(&orderID, &amount, &state)
+			if errors.Is(err, pgx.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			refundID = ids.New()
+			if _, err := tx.Exec(ctx, `INSERT INTO billing.refunds (id, order_id, user_id, amount_paise, reason, status, requested_at, updated_at,
+					provider_payment_id, provider_refund_id)
+				SELECT $1, id, user_id, $2, $3, 'failed', $4, $4, $5, $6 FROM billing.orders WHERE id = $7
+				ON CONFLICT (order_id, (coalesce(provider_payment_id, ''))) DO UPDATE
+					SET status = 'failed', provider_refund_id = excluded.provider_refund_id, updated_at = excluded.updated_at`,
+				refundID, amount, "automatic refund of duplicate payment "+paymentID+" was not paid by the gateway", now,
+				paymentID, gatewayRefundID, orderID); err != nil {
+				return err
+			}
+			if err := s.ledger(ctx, tx, orderID, "duplicateRefund", amount, "not paid: "+gatewayRefundID); err != nil {
+				return err
+			}
+		default:
+			return err
+		}
+		changed = true
+		return s.note(ctx, tx, orderID, state, "the gateway did not pay refund "+gatewayRefundID+": it is back in the Finance queue")
+	})
+	if err == nil && changed {
+		s.Counts.Refunds.Inc("failed")
+		slog.WarnContext(ctx, "a refund was not paid by the gateway", "gateway", gateway, "gatewayRefund", gatewayRefundID)
+	}
+	return err
+}
+
 // ApproveRefund pays a due refund through the provider, issues the credit
-// note, ends the plan and records it in the ledger (J10).
+// note, ends the plan and records it in the ledger (J10). A refund that the
+// gateway accepted and then did not pay (status failed) is paid again.
 func (s *Service) ApproveRefund(ctx context.Context, tx pgx.Tx, staffID, refundID string) error {
 	if !ids.Valid(refundID) {
 		return apperr.New(apperr.NotFound)
@@ -518,8 +639,9 @@ func (s *Service) ApproveRefund(ctx context.Context, tx pgx.Tx, staffID, refundI
 	var orderID, userID, status string
 	var amount int64
 	var duplicate *string // the duplicate payment this refund is for, if it is one
-	err := tx.QueryRow(ctx, `SELECT order_id::text, user_id::text, status, amount_paise, provider_payment_id FROM billing.refunds
-		WHERE id = $1 FOR UPDATE`, refundID).Scan(&orderID, &userID, &status, &amount, &duplicate)
+	var unpaid *string    // the gateway's refund that was accepted and then not paid, if there was one
+	err := tx.QueryRow(ctx, `SELECT order_id::text, user_id::text, status, amount_paise, provider_payment_id, provider_refund_id
+		FROM billing.refunds WHERE id = $1 FOR UPDATE`, refundID).Scan(&orderID, &userID, &status, &amount, &duplicate, &unpaid)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return apperr.New(apperr.NotFound)
 	}
@@ -533,8 +655,11 @@ func (s *Service) ApproveRefund(ctx context.Context, tx pgx.Tx, staffID, refundI
 	if err != nil {
 		return err
 	}
+	if status != "failed" {
+		unpaid = nil
+	}
 	if duplicate != nil {
-		return s.approveDuplicateRefund(ctx, tx, staffID, refundID, o, *duplicate, amount)
+		return s.approveDuplicateRefund(ctx, tx, staffID, refundID, o, *duplicate, amount, unpaid)
 	}
 	var paymentID, provider string
 	if err := tx.QueryRow(ctx, `SELECT provider_payment_id, provider FROM billing.payments WHERE order_id = $1 AND status = 'success'
@@ -546,9 +671,11 @@ func (s *Service) ApproveRefund(ctx context.Context, tx pgx.Tx, staffID, refundI
 	// Refunded at the gateway that took the payment; Google Play refunds are
 	// made in the Play Console. The reference makes a retry safe.
 	if gw, ok := s.d.Gateways.Get(provider); ok && gw.Capabilities().Refunds {
-		ref, err := gw.Refund(ctx, payments.RefundRequest{OrderRef: deref(o.providerOrderID), SubscriptionRef: o.subscription(),
+		callCtx, cancel := context.WithTimeout(ctx, refundCallTimeout)
+		ref, err := gw.Refund(callCtx, payments.RefundRequest{OrderRef: deref(o.providerOrderID), SubscriptionRef: o.subscription(),
 			PaymentID: paymentID, AmountPaise: amount,
-			Reference: refundRef("rf", refundID)})
+			Reference: refundReference("rf", unpaid, refundID)})
+		cancel()
 		if err != nil {
 			return s.refundNotMade(ctx, refundID, provider, err)
 		}
@@ -557,6 +684,17 @@ func (s *Service) ApproveRefund(ctx context.Context, tx pgx.Tx, staffID, refundI
 	if _, err := tx.Exec(ctx, `UPDATE billing.refunds SET status = $2, provider_refund_id = nullif($3, ''), approved_by = $4, updated_at = $5 WHERE id = $1`,
 		refundID, newStatus, providerRef, staffID, now); err != nil {
 		return err
+	}
+	if unpaid != nil {
+		// Approved before, and the gateway did not pay it. The order, its
+		// credit note and the plan were settled at that approval and stay
+		// as they are; only the money is sent again. The ledger took the
+		// amount back when the gateway reported the refund unpaid.
+		if err := s.ledger(ctx, tx, orderID, "refund", -amount, providerRef); err != nil {
+			return err
+		}
+		db.AfterCommit(tx, func() { s.Counts.Refunds.Inc(newStatus) })
+		return s.note(ctx, tx, orderID, o.State, "refund "+refundID+" made again: the gateway had not paid refund "+*unpaid)
 	}
 	if _, err := tx.Exec(ctx, `UPDATE billing.orders SET state = 'refunded', updated_at = $2 WHERE id = $1`, orderID, now); err != nil {
 		return err
@@ -593,9 +731,9 @@ func (s *Service) ApproveRefund(ctx context.Context, tx pgx.Tx, staffID, refundI
 
 // approveDuplicateRefund pays back one duplicate payment that the automatic
 // refund could not (section 4.6): only that payment is refunded. The order,
-// its invoice and the plan it bought stay as they are - the buyer paid twice
+// its invoice and the plan it bought stay as they are: the buyer paid twice
 // and keeps what the first payment bought.
-func (s *Service) approveDuplicateRefund(ctx context.Context, tx pgx.Tx, staffID, refundID string, o *Order, paymentID string, amount int64) error {
+func (s *Service) approveDuplicateRefund(ctx context.Context, tx pgx.Tx, staffID, refundID string, o *Order, paymentID string, amount int64, unpaid *string) error {
 	var provider, payStatus string
 	err := tx.QueryRow(ctx, `SELECT provider, status FROM billing.payments WHERE order_id = $1 AND provider_payment_id = $2 FOR UPDATE`,
 		o.ID, paymentID).Scan(&provider, &payStatus)
@@ -607,8 +745,10 @@ func (s *Service) approveDuplicateRefund(ctx context.Context, tx pgx.Tx, staffID
 	// The same reference as the automatic refund: if that one did reach the
 	// gateway after all, the gateway answers with it and pays nothing twice.
 	if gw, ok := s.d.Gateways.Get(provider); ok && gw.Capabilities().Refunds && payStatus == "duplicateReview" {
-		ref, err := gw.Refund(ctx, payments.RefundRequest{OrderRef: deref(o.providerOrderID), SubscriptionRef: o.subscription(),
-			PaymentID: paymentID, AmountPaise: amount, Reference: refundRef("dup", o.ID, paymentID)})
+		callCtx, cancel := context.WithTimeout(ctx, refundCallTimeout)
+		ref, err := gw.Refund(callCtx, payments.RefundRequest{OrderRef: deref(o.providerOrderID), SubscriptionRef: o.subscription(),
+			PaymentID: paymentID, AmountPaise: amount, Reference: refundReference("dup", unpaid, o.ID, paymentID)})
+		cancel()
 		if err != nil {
 			return s.refundNotMade(ctx, refundID, provider, err)
 		}
@@ -629,6 +769,18 @@ func (s *Service) approveDuplicateRefund(ctx context.Context, tx pgx.Tx, staffID
 		}
 	}
 	db.AfterCommit(tx, func() { s.Counts.Refunds.Inc(newStatus) })
+	if o.State == "reconciliationRequired" {
+		// A held payment (Service.hold): it bought nothing, so with its
+		// refund the order is closed.
+		if _, err := tx.Exec(ctx, `UPDATE billing.orders SET state = 'refunded', updated_at = $2 WHERE id = $1`, o.ID, now); err != nil {
+			return err
+		}
+		if err := s.event(ctx, tx, o.ID, "refunded", "payment "+paymentID+" refunded: refund "+refundID); err != nil {
+			return err
+		}
+		return notify.PushTx(ctx, s.d, tx, notify.PushArgs{UserID: o.userID, Type: "refunds", Title: "Refund on the way",
+			Body: "Your payment of " + rupees(amount) + " could not be used for your order and is being refunded."})
+	}
 	if err := s.note(ctx, tx, o.ID, o.State, "duplicate payment "+paymentID+" refunded: refund "+refundID); err != nil {
 		return err
 	}
@@ -645,11 +797,13 @@ type PlayAcknowledgeArgs struct {
 
 func (PlayAcknowledgeArgs) Kind() string { return "billing.playAcknowledge" }
 
-// 16 attempts with River's backoff span about two days, inside Google's three.
+// InsertOpts allows 16 attempts: with River's backoff they span about two
+// days, inside Google's three.
 func (PlayAcknowledgeArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, MaxAttempts: 16}
 }
 
+// PlayAcknowledgeWorker runs PlayAcknowledgeArgs jobs.
 type PlayAcknowledgeWorker struct {
 	river.WorkerDefaults[PlayAcknowledgeArgs]
 	S *Service

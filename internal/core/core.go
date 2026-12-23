@@ -59,8 +59,9 @@ type Deps struct {
 	Turnstile     *messaging.Turnstile
 	AppCheck      *google.AppCheck
 	Google        *google.IDTokens
-	// Gateways are the online payment gateways (Razorpay, Cashfree);
-	// billing chooses among them by the Payments settings.
+	// Gateways are the online payment gateways (Cashfree, Razorpay). The
+	// one named by BM_PAYMENT_GATEWAY takes new payments; each keeps
+	// serving the orders it already holds.
 	Gateways *payments.Gateways
 	// WhatsAppDocs sends invoices as PDF documents on WhatsApp.
 	WhatsAppDocs messaging.DocumentSender

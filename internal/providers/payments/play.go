@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -13,8 +14,9 @@ import (
 	"golang.org/x/oauth2"
 )
 
-// ---------------------------------------------------------------- Google Play
+// Google Play
 
+// Play is the Google Play Developer API for the app's in-app purchases.
 type Play struct {
 	PackageName string
 	Tokens      oauth2.TokenSource
@@ -58,7 +60,13 @@ func (p *Play) call(ctx context.Context, method, path string, body any, out any)
 	}
 	res, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("play: %w", err)
+		// The address of a purchase call holds the purchase token, and a
+		// transport error quotes the address: only its cause is kept.
+		var ue *url.Error
+		if errors.As(err, &ue) {
+			err = ue.Err
+		}
+		return fmt.Errorf("play: %s: %w", method, err)
 	}
 	defer res.Body.Close()
 	data, _ := io.ReadAll(io.LimitReader(res.Body, 1<<20))
@@ -140,6 +148,13 @@ func (p *Play) VerifySubscription(ctx context.Context, token string) (PlayPurcha
 		pp.AutoRenewing = out.LineItems[0].AutoRenewingPlan != nil && out.LineItems[0].AutoRenewingPlan.AutoRenewEnabled
 	}
 	return pp, nil
+}
+
+// CancelSubscription stops the renewals of a subscription at the buyer's
+// request. The period already paid for runs to its end.
+func (p *Play) CancelSubscription(ctx context.Context, token string) error {
+	return p.call(ctx, http.MethodPost, "/purchases/subscriptionsv2/tokens/"+url.PathEscape(token)+":cancel",
+		map[string]any{"cancellationContext": map[string]any{"cancellationType": "USER_REQUESTED_STOP_RENEWALS"}}, nil)
 }
 
 // AcknowledgeSubscription acknowledges a subscription purchase.

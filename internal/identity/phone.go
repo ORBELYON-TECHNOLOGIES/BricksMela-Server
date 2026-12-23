@@ -3,6 +3,7 @@ package identity
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"time"
 
@@ -57,19 +58,29 @@ func (s *Service) sendSMSCode(ctx context.Context, purpose, n string) error {
 	case err != nil:
 		return err
 	}
-	_, _, err = s.d.KV.Daily(ctx, "otp:sms:"+n, st.Int(settings.OTPPerDay))
+	// Counted even if the client has gone (see RequestWhatsAppCode).
+	_, _, err = s.d.KV.Daily(context.WithoutCancel(ctx), "otp:sms:"+n, st.Int(settings.OTPPerDay))
 	return err
 }
 
-// accountByNumber finds the open account whose verified WhatsApp or calling
-// number is n ("" when none).
+// numberProofAge is how long a proof that a user holds a number (a code
+// entered for it) lets that number sign in. A mobile operator gives a number
+// to someone else only after it has been out of use for longer than this,
+// so within it the holder is still the person who entered the code. After
+// it, the user signs in another way and verifies the number again.
+const numberProofAge = 90 * 24 * time.Hour
+
+// accountByNumber finds the open account that n signs in to ("" when
+// none): the account that proved it holds n most recently, and within
+// numberProofAge. A number verified long ago on one account and since then
+// on another belongs to the later one.
 func (s *Service) accountByNumber(ctx context.Context, q db.Querier, n string) (string, error) {
 	var id string
 	err := q.QueryRow(ctx, `SELECT u.id::text FROM identity.users u
-		WHERE u.status NOT IN ('deleted', 'banned') AND (
-			EXISTS (SELECT 1 FROM identity.numbers n WHERE n.user_id = u.id AND n.number_hash = $1) OR
-			EXISTS (SELECT 1 FROM identity.calling_numbers c WHERE c.user_id = u.id AND c.number_hash = $1))
-		ORDER BY u.created_at LIMIT 1`, s.d.Cipher.Index("phone", n)).Scan(&id)
+		JOIN (SELECT user_id, verified_at FROM identity.numbers WHERE number_hash = $1
+			UNION ALL SELECT user_id, verified_at FROM identity.calling_numbers WHERE number_hash = $1) p ON p.user_id = u.id
+		WHERE u.status NOT IN ('deleted', 'banned') AND p.verified_at > $2
+		ORDER BY p.verified_at DESC, u.created_at LIMIT 1`, s.d.Cipher.Index("phone", n), s.d.Now().Add(-numberProofAge)).Scan(&id)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return "", nil
 	}
@@ -116,7 +127,19 @@ func (s *Service) SignInWithPhone(ctx context.Context, number, code string) (*Us
 	if userID == "" {
 		return nil, Tokens{}, apperr.New(apperr.InvalidCode)
 	}
-	return s.signInID(ctx, userID)
+	u, tokens, err := s.signInID(ctx, userID)
+	if err != nil {
+		return nil, Tokens{}, err
+	}
+	// The code just entered is a new proof that this user holds the number.
+	target := s.d.Cipher.Index("phone", n)
+	for _, table := range []string{"identity.numbers", "identity.calling_numbers"} {
+		if _, err := s.d.Pool.Exec(context.WithoutCancel(ctx), `UPDATE `+table+` SET verified_at = $3 WHERE user_id = $1 AND number_hash = $2`,
+			userID, target, s.d.Now()); err != nil {
+			slog.WarnContext(ctx, "number proof not recorded", "err", err)
+		}
+	}
+	return u, tokens, nil
 }
 
 // RequestCallingNumberCode sends an SMS code to verify a separate calling
@@ -207,7 +230,7 @@ func (s *Service) callingNumber(ctx context.Context, q db.Querier, userID string
 	return s.d.Cipher.Open(enc, "call:"+userID)
 }
 
-// ---------------------------------------------------------------- HTTP
+// HTTP
 
 func (s *Service) handlePhoneCode(w http.ResponseWriter, r *http.Request) error {
 	var in struct {

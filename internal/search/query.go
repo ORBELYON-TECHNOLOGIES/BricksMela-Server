@@ -114,9 +114,9 @@ func (r *params) where(q *Query, dict *catalog.Dictionary) {
 		}
 	}
 	if r.v.Get("lat") != "" || r.v.Get("lng") != "" {
-		lat, err1 := strconv.ParseFloat(r.v.Get("lat"), 64)
-		lng, err2 := strconv.ParseFloat(r.v.Get("lng"), 64)
-		if err1 != nil || err2 != nil || lat < 6 || lat > 37.5 || lng < 68 || lng > 97.5 {
+		lat, latErr := strconv.ParseFloat(r.v.Get("lat"), 64)
+		lng, lngErr := strconv.ParseFloat(r.v.Get("lng"), 64)
+		if latErr != nil || lngErr != nil || lat < 6 || lat > 37.5 || lng < 68 || lng > 97.5 {
 			r.bad["lat"] = "Location outside India."
 		} else {
 			q.NearMe, q.Lat, q.Lng = true, lat, lng
@@ -604,11 +604,14 @@ type Cursor struct {
 	Offset int    `json:"o"`
 }
 
+// Encode returns the cursor as the opaque text the app sends back.
 func (c Cursor) Encode() string {
 	b, _ := json.Marshal(c)
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
+// DecodeCursor reads a cursor the app sent back and rejects anything that
+// is not one.
 func DecodeCursor(s string) (Cursor, error) {
 	var c Cursor
 	b, err := base64.RawURLEncoding.DecodeString(s)

@@ -67,6 +67,8 @@ func scanStaff(row pgx.Row) (*Staff, []byte, string, int64, error) {
 const staffSelect = `SELECT id::text, name, email, is_super_admin, disabled, must_change_password, permissions, password_hash,
 	totp_enc, totp_last_step FROM admin.staff`
 
+// Service is the staff accounts: sign-in with password and TOTP, sessions,
+// permissions and account set-up.
 type Service struct {
 	d *core.Deps
 }
@@ -125,7 +127,7 @@ func (s *Service) ChangePassword(ctx context.Context, current, next, totp string
 	if next == current || strings.Contains(strings.ToLower(next), strings.Split(st.Email, "@")[0]) {
 		return apperr.Field("newPassword", "Choose a new password that does not contain your email.")
 	}
-	hash, err := secure.HashPassword(next)
+	hash, err := secure.HashPassword(ctx, next)
 	if err != nil {
 		return err
 	}
@@ -134,7 +136,11 @@ func (s *Service) ChangePassword(ctx context.Context, current, next, totp string
 		if err := tx.QueryRow(ctx, `SELECT password_hash FROM admin.staff WHERE id = $1 FOR UPDATE`, st.ID).Scan(&stored); err != nil {
 			return err
 		}
-		if !secure.CheckPassword(stored, current) {
+		matches, err := secure.CheckPassword(ctx, stored, current)
+		if err != nil {
+			return err
+		}
+		if !matches {
 			return apperr.Field("currentPassword", "The current password is wrong.")
 		}
 		if err := s.confirmTOTP(ctx, tx, st.ID, totp); err != nil {
@@ -186,6 +192,36 @@ func (s *Service) confirmTOTP(ctx context.Context, tx pgx.Tx, staffID, code stri
 	return err
 }
 
+// wrongConfirmation follows a wrong code given to confirm a sensitive write.
+// At the limit (the one sign-in has) no code is accepted for the lock's
+// time, and the session that made the attempts is ended: a signed-in session
+// that guesses codes is treated as a stolen one. The staff member signs in
+// again once the lock has passed.
+//
+// n is the wrong code's number in the window, as kv.Guess counted it.
+func (s *Service) wrongConfirmation(ctx context.Context, staffID string, n int) {
+	if n < totpLockAfter {
+		return
+	}
+	_ = s.d.KV.Lock(ctx, totpLockKey+staffID, totpLockWindow)
+	_ = s.d.KV.ClearFailures(ctx, totpLockKey+staffID)
+	slog.WarnContext(ctx, "staff session ended: too many wrong authenticator codes on sensitive changes", "staff", staffID)
+	p, err := auth.Require(ctx)
+	if err != nil {
+		return
+	}
+	ctx = context.WithoutCancel(ctx)
+	if err := db.Tx(ctx, s.d.Pool, func(tx pgx.Tx) error {
+		if err := s.revoke(ctx, tx, p.SessionID); err != nil {
+			return err
+		}
+		return Audit(ctx, tx, s.d.Now(), staffID, "staff.confirmationLocked", "staff:"+staffID,
+			"Too many wrong authenticator codes on sensitive changes. The session was ended.", nil, nil)
+	}); err != nil {
+		slog.ErrorContext(ctx, "staff session not ended after too many wrong authenticator codes", "staff", staffID, "err", err)
+	}
+}
+
 // Audit writes one audit entry: who, what, before / after, when and why.
 func Audit(ctx context.Context, tx pgx.Tx, now time.Time, staffID, action, target, reason string, before, after any) error {
 	b, _ := json.Marshal(before)
@@ -201,7 +237,7 @@ func Audit(ctx context.Context, tx pgx.Tx, now time.Time, staffID, action, targe
 	return err
 }
 
-// ---------------------------------------------------------------- sign-in
+// Sign-in
 
 // SignIn checks email and password and returns a short TOTP challenge.
 func (s *Service) SignIn(ctx context.Context, email, password string) (string, error) {
@@ -209,30 +245,93 @@ func (s *Service) SignIn(ctx context.Context, email, password string) (string, e
 	if email == "" || password == "" || len(password) > 256 {
 		return "", apperr.Msg(apperr.Unauthorized, "The email or password is wrong.")
 	}
-	if wait, err := s.d.KV.Locked(ctx, "staff:"+email); err != nil {
-		return "", err
-	} else if wait > 0 {
-		return "", apperr.Retry(apperr.RateLimited, wait)
+	// Wrong passwords are counted twice: from the caller's address, and
+	// from everywhere together (the limits are explained at the constants).
+	anywhere := "staff:" + email
+	here := anywhere + "|" + httpx.ClientOf(ctx).Network()
+	for _, key := range []string{here, anywhere} {
+		if wait, err := s.d.KV.Locked(ctx, key); err != nil {
+			return "", err
+		} else if wait > 0 {
+			return "", apperr.Retry(apperr.RateLimited, wait)
+		}
 	}
 	if err := s.d.LimitPeriod(ctx, "staff:signin", 10, time.Minute); err != nil {
 		return "", err
 	}
-	st, _, hash, _, err := scanStaff(s.d.Pool.QueryRow(ctx, staffSelect+` WHERE lower(email) = $1`, email))
-	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+	// Counted before the password is checked (kv.Guess), so guesses sent
+	// together cannot outrun the limits.
+	nHere, ok, err := s.d.KV.Guess(ctx, here, staffSignInFails, staffSignInWindow)
+	if err != nil {
 		return "", err
 	}
-	if !secure.CheckPassword(hash, password) || st == nil || st.Disabled {
-		if n, err := s.d.KV.Failures(ctx, "staff:"+email, 15*time.Minute); err == nil && n >= 5 {
-			_ = s.d.KV.Lock(ctx, "staff:"+email, 15*time.Minute)
-			_ = s.d.KV.ClearFailures(ctx, "staff:"+email)
+	if !ok {
+		return "", apperr.Retry(apperr.RateLimited, staffSignInWindow)
+	}
+	nAnywhere, ok, err := s.d.KV.Guess(ctx, anywhere, staffSignInFailsAnywhere, staffSignInWindow)
+	if err != nil || !ok {
+		_ = s.d.KV.Forgive(context.WithoutCancel(ctx), here)
+		if err != nil {
+			return "", err
+		}
+		return "", apperr.Retry(apperr.RateLimited, staffSignInWindow)
+	}
+	// Not checked (the server is busy, the request ended, the database did
+	// not answer) is not a wrong password: it is answered as such and the
+	// counts are taken back.
+	notChecked := func(err error) (string, error) {
+		_ = s.d.KV.Forgive(context.WithoutCancel(ctx), here)
+		_ = s.d.KV.Forgive(context.WithoutCancel(ctx), anywhere)
+		return "", err
+	}
+	st, _, hash, _, err := scanStaff(s.d.Pool.QueryRow(ctx, staffSelect+` WHERE lower(email) = $1`, email))
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return notChecked(err)
+	}
+	matches, err := secure.CheckPassword(ctx, hash, password)
+	if err != nil {
+		return notChecked(err)
+	}
+	if !matches || st == nil || st.Disabled {
+		if nHere >= staffSignInFails {
+			_ = s.d.KV.Lock(ctx, here, staffSignInWindow)
+			_ = s.d.KV.ClearFailures(ctx, here)
+		}
+		if nAnywhere >= staffSignInFailsAnywhere {
+			_ = s.d.KV.Lock(ctx, anywhere, staffSignInWindow)
+			_ = s.d.KV.ClearFailures(ctx, anywhere)
+			slog.WarnContext(ctx, "staff sign-in locked for every address: too many wrong passwords", "staff", staffIDOf(st))
 		}
 		return "", apperr.Msg(apperr.Unauthorized, "The email or password is wrong.")
 	}
-	_ = s.d.KV.ClearFailures(ctx, "staff:"+email)
+	_ = s.d.KV.ClearFailures(ctx, here)
+	_ = s.d.KV.ClearFailures(ctx, anywhere)
 	challenge := secure.Token(32)
 	_, err = s.d.Pool.Exec(ctx, `INSERT INTO admin.challenges (token_hash, staff_id, kind, expires_at) VALUES ($1, $2, $3, $4)`,
 		secure.TokenHash(challenge), st.ID, clientKind(ctx), s.d.Now().Add(5*time.Minute))
 	return challenge, err
+}
+
+// Wrong staff passwords. From one address, 5 in 15 minutes lock that address
+// out of the account for 15 minutes. A lock on the email alone at that
+// number would let anyone who knows a staff member's email keep them out by
+// sending wrong passwords, so the count across all addresses locks only at
+// 30. The authenticator code still stands between a guessed password and
+// the account, and its own lock (totpLockAfter) can be reached only with
+// the password.
+const (
+	staffSignInFails         = 5
+	staffSignInFailsAnywhere = 30
+	staffSignInWindow        = 15 * time.Minute
+)
+
+// staffIDOf is the account's ID for a log line, or "" for an email that
+// belongs to no staff member (the email itself is not logged).
+func staffIDOf(st *Staff) string {
+	if st == nil {
+		return ""
+	}
+	return st.ID
 }
 
 func clientKind(ctx context.Context) string {
@@ -258,6 +357,9 @@ func (s *Service) VerifyTOTP(ctx context.Context, challenge, code string) (*Staf
 	var out *StaffTokens
 	wrong := false
 	var staffID string
+	// The wrong-code count of this attempt, taken before the code is
+	// checked (kv.Guess); 0 while nothing has been counted.
+	guess := 0
 	err := db.Tx(ctx, s.d.Pool, func(tx pgx.Tx) error {
 		var kind string
 		var attempts int
@@ -282,6 +384,14 @@ func (s *Service) VerifyTOTP(ctx context.Context, challenge, code string) (*Staf
 		} else if wait > 0 {
 			return apperr.Retry(apperr.RateLimited, wait)
 		}
+		n, ok, err := s.d.KV.Guess(ctx, totpLockKey+staffID, totpLockAfter, totpLockWindow)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return apperr.Retry(apperr.RateLimited, totpLockWindow)
+		}
+		guess = n
 		if err := s.confirmTOTP(ctx, tx, staffID, code); err != nil {
 			if !apperr.Is(err, apperr.InvalidCode) {
 				return err
@@ -327,10 +437,15 @@ func (s *Service) VerifyTOTP(ctx context.Context, challenge, code string) (*Staf
 		return nil
 	})
 	if err != nil {
+		// The sign-in failed for another reason than the code: the count
+		// is taken back.
+		if guess > 0 {
+			_ = s.d.KV.Forgive(context.WithoutCancel(ctx), totpLockKey+staffID)
+		}
 		return nil, err
 	}
 	if wrong {
-		if n, err := s.d.KV.Failures(ctx, totpLockKey+staffID, totpLockWindow); err == nil && n >= totpLockAfter {
+		if guess >= totpLockAfter {
 			_ = s.d.KV.Lock(ctx, totpLockKey+staffID, totpLockWindow)
 			_ = s.d.KV.ClearFailures(ctx, totpLockKey+staffID)
 			slog.WarnContext(ctx, "staff sign-in locked: too many wrong authenticator codes", "staff", staffID)
@@ -424,7 +539,7 @@ func (s *Service) CheckPrincipal(ctx context.Context, p auth.Principal) error {
 	return nil
 }
 
-// ---------------------------------------------------------------- account set-up
+// Account set-up
 
 // CreateStaff creates a staff account and returns its temporary password and
 // TOTP secret (shown once, to be entered in an authenticator app).
@@ -438,7 +553,7 @@ func CreateStaff(ctx context.Context, d *core.Deps, tx pgx.Tx, email, name strin
 		return "", "", "", apperr.Field("name", "Enter the full name.")
 	}
 	password = secure.Token(15)
-	hash, err := secure.HashPassword(password)
+	hash, err := secure.HashPassword(ctx, password)
 	if err != nil {
 		return "", "", "", err
 	}

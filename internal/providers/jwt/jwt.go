@@ -42,6 +42,8 @@ type Verifier struct {
 	fetched time.Time
 }
 
+// NewVerifier verifies tokens against the keys published at jwksURL. A nil
+// client or a nil clock means the default.
 func NewVerifier(jwksURL string, client *http.Client, now func() time.Time) *Verifier {
 	if client == nil {
 		client = &http.Client{Timeout: 5 * time.Second}
@@ -98,9 +100,9 @@ func (v *Verifier) Verify(ctx context.Context, token string) (*Claims, error) {
 			}
 		}
 	}
-	exp, ok1 := raw["exp"].(float64)
+	exp, hasExpiry := raw["exp"].(float64)
 	iat, _ := raw["iat"].(float64)
-	if !ok1 {
+	if !hasExpiry {
 		return nil, errors.New("jwt: no expiry")
 	}
 	c.Expiry = time.Unix(int64(exp), 0)
@@ -185,9 +187,9 @@ func (v *Verifier) fetch(ctx context.Context) error {
 		if k.Kty != "RSA" {
 			continue
 		}
-		n, err1 := b64.DecodeString(k.N)
-		e, err2 := b64.DecodeString(k.E)
-		if err1 != nil || err2 != nil || len(e) > 4 {
+		n, modulusErr := b64.DecodeString(k.N)
+		e, exponentErr := b64.DecodeString(k.E)
+		if modulusErr != nil || exponentErr != nil || len(e) > 4 {
 			continue
 		}
 		keys[k.Kid] = &rsa.PublicKey{N: new(big.Int).SetBytes(n), E: int(new(big.Int).SetBytes(e).Int64())}

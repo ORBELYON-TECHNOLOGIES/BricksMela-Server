@@ -130,7 +130,7 @@ func (s *Service) views(ctx context.Context, q db.Querier, list []*Listing) ([]*
 	if err := drows.Err(); err != nil {
 		return nil, err
 	}
-	ready, err := readyPhotos(ctx, q, idList)
+	ready, err := readyPhotos(ctx, q, idList, false)
 	if err != nil {
 		return nil, err
 	}
@@ -142,9 +142,12 @@ func (s *Service) views(ctx context.Context, q db.Querier, list []*Listing) ([]*
 	return out, nil
 }
 
-func readyPhotos(ctx context.Context, q db.Querier, listingIDs []string) (map[string]readyPhoto, error) {
+// readyPhotos are the processed photos of the listings. With checkedOnly,
+// only those that passed the safety check or a moderator.
+func readyPhotos(ctx context.Context, q db.Querier, listingIDs []string, checkedOnly bool) (map[string]readyPhoto, error) {
 	rows, err := q.Query(ctx, `SELECT id::text, object_key, coalesce(thumb_key, ''), coalesce(blurhash, ''), bytes FROM media.photos
-		WHERE listing_id = ANY ($1::uuid[]) AND state = 'ready' AND object_key IS NOT NULL`, listingIDs)
+		WHERE listing_id = ANY ($1::uuid[]) AND state = 'ready' AND object_key IS NOT NULL
+			AND (NOT $2 OR safety_status = 'ok')`, listingIDs, checkedOnly)
 	if err != nil {
 		return nil, err
 	}
@@ -186,16 +189,37 @@ func (s *Service) sign(photos []domain.Photo, ready map[string]readyPhoto) error
 	return nil
 }
 
-// SignPhotos signs one listing's photos.
+// SignPhotos signs one listing's photos, for its publisher and for staff.
 func (s *Service) SignPhotos(ctx context.Context, q db.Querier, listingID string, photos []domain.Photo) error {
 	if len(photos) == 0 {
 		return nil
 	}
-	ready, err := readyPhotos(ctx, q, []string{listingID})
+	ready, err := readyPhotos(ctx, q, []string{listingID}, false)
 	if err != nil {
 		return err
 	}
 	return s.sign(photos, ready)
+}
+
+// PublicPhotos are the photos of a listing that other people are shown,
+// signed: those that passed the safety check or a moderator. A photo added
+// to a published listing appears once its check has passed; one that was
+// flagged does not appear.
+func (s *Service) PublicPhotos(ctx context.Context, q db.Querier, listingID string, photos []domain.Photo) ([]domain.Photo, error) {
+	out := []domain.Photo{}
+	if len(photos) == 0 {
+		return out, nil
+	}
+	ready, err := readyPhotos(ctx, q, []string{listingID}, true)
+	if err != nil {
+		return nil, err
+	}
+	for _, ph := range photos {
+		if _, ok := ready[ph.ID]; ok {
+			out = append(out, ph)
+		}
+	}
+	return out, s.sign(out, ready)
 }
 
 // Mine lists the publisher's listings, newest first.
@@ -334,6 +358,15 @@ func (s *Service) Save(ctx context.Context, p auth.Principal, id string, c domai
 			out, err = s.view(ctx, tx, l)
 			return err
 		}
+		// A listing that has been submitted stays complete. The required
+		// set was checked when it was signed, and an edit that applies at
+		// once must not undo that: remove the last photo or the rent of a
+		// listing that is in search or on its way there.
+		if l.Status != domain.Draft && l.Status != domain.ChangesRequested {
+			if err := s.editAllowed(ctx, tx, l, &c, p.Role, published); err != nil {
+				return err
+			}
+		}
 		meaningful := meaningfulChange(&l.Content, &c)
 		l.Content, l.PendingContent = c, nil
 		l.StrengthPct = domain.Strength(&c)
@@ -372,6 +405,41 @@ func (s *Service) Save(ctx context.Context, p auth.Principal, id string, c domai
 		ch.Publish(ctx, s.d.KV)
 	}
 	return out, err
+}
+
+// editAllowed checks an edit that applies at once to a submitted listing.
+// The content must still be complete. On a published listing it must also
+// pass the automatic text checks: no moderator sees this edit before
+// tenants do, so wording that would hold a new listing for review (a
+// blocked phrase, a phone number in the name) is refused here.
+func (s *Service) editAllowed(ctx context.Context, tx pgx.Tx, l *Listing, c *domain.Content, role string, published bool) error {
+	fields := map[string]string{}
+	for _, issue := range s.submitIssues(ctx, tx, l.ID, c, role) {
+		// The date a place became available may lie in the past by now;
+		// only a new date is held to the window.
+		if issue == "availableFromOutOfRange" && sameTime(l.Content.Terms.AvailableFrom, c.Terms.AvailableFrom) {
+			continue
+		}
+		fields[string(issue)] = "required"
+	}
+	if len(fields) > 0 {
+		return apperr.Fields(fields)
+	}
+	if !published || s.Reviewer == nil {
+		return nil
+	}
+	flags, err := s.Reviewer.TextFlags(ctx, tx, c)
+	if err != nil {
+		return err
+	}
+	if len(flags) > 0 {
+		return apperr.Field("text", "Remove phone numbers, links and wording about selling from the name, address and description.")
+	}
+	return nil
+}
+
+func sameTime(a, b *time.Time) bool {
+	return (a == nil) == (b == nil) && (a == nil || a.Equal(*b))
 }
 
 // meaningfulChange: small edits (description wording, notes) do not move a
@@ -527,6 +595,11 @@ func (s *Service) SetBeds(ctx context.Context, p auth.Principal, id, optionID st
 		if err != nil {
 			return err
 		}
+		// The bed count is part of the listing: no change while the listing
+		// cannot be edited (suspended, paused for its plan, rejected).
+		if !domain.CanEdit(l.Status) {
+			return apperr.Msg(apperr.Conflict, "This listing cannot be edited now.")
+		}
 		o := l.Content.RoomOption(optionID)
 		if o == nil {
 			return apperr.New(apperr.NotFound)
@@ -564,7 +637,7 @@ func (s *Service) SetBeds(ctx context.Context, p auth.Principal, id, optionID st
 	return out, err
 }
 
-// ---------------------------------------------------------------- declaration and submit
+// Declaration and submit
 
 // Declaration is the current text for the publisher's role.
 type Declaration struct {
@@ -574,6 +647,7 @@ type Declaration struct {
 	RoleSpecific string   `json:"roleSpecific"`
 }
 
+// CurrentDeclaration returns the newest declaration text for a role.
 func (s *Service) CurrentDeclaration(ctx context.Context, q db.Querier, role string) (*Declaration, error) {
 	d := &Declaration{Role: role}
 	err := q.QueryRow(ctx, `SELECT version, common, role_specific FROM declaration.texts WHERE role = $1

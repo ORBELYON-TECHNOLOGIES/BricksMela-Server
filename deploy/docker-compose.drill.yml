@@ -1,4 +1,5 @@
-# Restore drill only (ops/restore-drill.sh), never on the live server.
+# Restore drill only ("bm restore-drill", ops/restore-drill.sh), never on the
+# live server.
 #
 # A restored cluster has the same system identifier as the live one, and the
 # drill server holds the same backup secrets. With archiving on it would push

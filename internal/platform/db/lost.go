@@ -22,6 +22,13 @@ func Lost(err error) bool {
 	if err == nil {
 		return false
 	}
+	// A statement cut short because its own request ended (the client went
+	// away, or the request ran out of time) says nothing about the database.
+	// pgx reports it as a timeout on the connection, which would otherwise
+	// pass for a network error below.
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
 	var pg *pgconn.PgError
 	if errors.As(err, &pg) {
 		// 57P01 admin shutdown, 57P02 crash shutdown, 57P03 cannot connect
@@ -37,7 +44,9 @@ func Lost(err error) bool {
 // resetOnLoss discards every pooled connection at the first sign of a lost
 // one (at most once a second): after a database restart the others are
 // almost certainly dead too, and each would otherwise fail one request
-// before the pool noticed.
+// before the pool noticed. A request that ended on its own does not count
+// (see Lost): otherwise anyone could make the pool reconnect every second
+// by opening requests and dropping them.
 type resetOnLoss struct {
 	inner pgx.QueryTracer
 	pool  atomic.Pointer[pgxpool.Pool]
@@ -55,7 +64,7 @@ func (r *resetOnLoss) TraceQueryEnd(ctx context.Context, c *pgx.Conn, data pgx.T
 	if r.inner != nil {
 		r.inner.TraceQueryEnd(ctx, c, data)
 	}
-	if !Lost(data.Err) {
+	if !Lost(data.Err) || ctx.Err() != nil {
 		return
 	}
 	now := time.Now().UnixMilli()

@@ -30,7 +30,7 @@ func confirmOrder(t *testing.T, c *apptest.Client, id string) string {
 // TestDuplicatePaymentRefundedByFinance covers a second payment that the
 // automatic refund could not return (section 4.6): it waits for Finance, and
 // approving it refunds that payment only. The order stays paid, its plan
-// stays active and no credit note is issued - the buyer paid twice and keeps
+// stays active and no credit note is issued: the buyer paid twice and keeps
 // what the first payment bought.
 func TestDuplicatePaymentRefundedByFinance(t *testing.T) {
 	e := apptest.New(t)
@@ -209,6 +209,36 @@ func TestReplacedMandateIsCancelled(t *testing.T) {
 	}
 }
 
+// TestOneTimePurchaseEndsTheMandate covers a buyer with an auto-renew plan
+// who then buys a one-time plan: the plan no longer renews, so its mandate is
+// cancelled at the gateway. Left active, it would keep debiting a plan that
+// shows auto-renew off and offers the buyer no way to stop it.
+func TestOneTimePurchaseEndsTheMandate(t *testing.T) {
+	e := apptest.New(t)
+	tenant := signUp(t, e, "tenant", "meera@example.com", "Meera Nair")
+	verifyWhatsApp(t, e, tenant, "9830022222")
+	mandate := order(t, tenant, "tenant30", true, []string{"cashfree"}).Must(t, http.StatusOK)
+	sub := checkout(t, mandate)["subscriptionRef"].(string)
+	e.Cashfree.Authorize(sub)
+	if s := confirmOrder(t, tenant, mandate.Body["id"].(string)); s != "success" {
+		t.Fatalf("mandate order: %s", s)
+	}
+	e.RunJobs()
+	if len(e.Cashfree.Cancelled) != 0 {
+		t.Fatalf("cancelled before any second purchase: %v", e.Cashfree.Cancelled)
+	}
+
+	buy(t, e, tenant, "tenant7")
+	e.RunJobs()
+	if len(e.Cashfree.Cancelled) != 1 || e.Cashfree.Cancelled[0] != sub {
+		t.Fatalf("cancelled %v: want the mandate %s", e.Cashfree.Cancelled, sub)
+	}
+	ent := tenant.Do(http.MethodGet, "/me/subscriptions?audience=tenant", nil, "").Must(t, http.StatusOK).Body["entitlement"].(map[string]any)
+	if ent["autoRenew"] != false || ent["status"] != "active" {
+		t.Fatalf("after the one-time purchase: %v", ent)
+	}
+}
+
 // TestReconciliationReachesEveryOrder covers a payment whose confirmation and
 // webhook were both lost while many older checkouts lie abandoned (section
 // 4.6): reconciliation still reaches it, and does not ask the gateway about
@@ -334,9 +364,9 @@ func TestWebhookIsRecordedOnlyWhenProcessed(t *testing.T) {
 	}
 
 	// Redis is down: a signed payment event is still processed.
-	raw2, _ := json.Marshal(cashfreePaid(later, e.Cashfree.Pay(later), 59))
+	laterEvent, _ := json.Marshal(cashfreePaid(later, e.Cashfree.Pay(later), 59))
 	e.StopRedis()
-	if code := deliver(raw2, apptest.CashfreeWebhook(raw2, e.Clock.Now())); code != http.StatusNoContent || orderState(t, e, later) != "success" {
+	if code := deliver(laterEvent, apptest.CashfreeWebhook(laterEvent, e.Clock.Now())); code != http.StatusNoContent || orderState(t, e, later) != "success" {
 		t.Fatalf("payment event during a Redis outage: %d, order %s", code, orderState(t, e, later))
 	}
 }

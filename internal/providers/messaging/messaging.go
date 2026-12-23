@@ -107,7 +107,7 @@ func postJSON(ctx context.Context, client *http.Client, u string, headers map[st
 	return res.StatusCode, out, nil
 }
 
-// ---------------------------------------------------------------- ZeptoMail
+// ZeptoMail
 
 // ZeptoMail sends transactional email through the ZeptoMail API (India DC).
 type ZeptoMail struct {
@@ -158,7 +158,7 @@ func (z *ZeptoMail) Send(ctx context.Context, m Email) error {
 	}
 }
 
-// ---------------------------------------------------------------- WhatsApp
+// WhatsApp
 
 // WhatsApp sends authentication-template codes through the Meta Cloud API.
 type WhatsApp struct {
@@ -325,7 +325,7 @@ func (w *WhatsApp) sendTemplate(ctx context.Context, e164, template string, comp
 	}
 }
 
-// ---------------------------------------------------------------- MSG91
+// MSG91
 
 // MSG91 sends SMS through MSG91's Flow API with India DLT templates
 // (AUTH-04, NOTIF-04). Templates and sender ID are registered on the DLT
@@ -398,7 +398,7 @@ func (m *MSG91) flow(ctx context.Context, e164, templateID string, vars map[stri
 	}
 }
 
-// ---------------------------------------------------------------- FCM
+// FCM
 
 // FCM sends push notifications through Firebase Cloud Messaging HTTP v1.
 type FCM struct {
@@ -442,7 +442,7 @@ func (f *FCM) Send(ctx context.Context, p Push) error {
 	return fmt.Errorf("fcm: status %d", status)
 }
 
-// ---------------------------------------------------------------- Turnstile
+// Turnstile
 
 // Turnstile verifies Cloudflare Turnstile tokens from web forms (AUTH-06).
 type Turnstile struct {

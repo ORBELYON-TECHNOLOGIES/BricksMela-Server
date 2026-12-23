@@ -2,6 +2,7 @@ package app_test
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/rand"
 	"crypto/rsa"
@@ -17,6 +18,8 @@ import (
 	"bricksmela/backend/internal/apptest"
 	"bricksmela/backend/internal/platform/settings"
 	"bricksmela/backend/internal/providers/google"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // googleKeys answers Google's certificate URL with one test key, so real
@@ -110,6 +113,14 @@ func TestGoogleSignIn(t *testing.T) {
 	if u := after.Body["user"].(map[string]any); u["id"] != linked.Body["user"].(map[string]any)["id"] || u["email"] != "tina.new@example.com" {
 		t.Fatalf("Google sign-in after an email change: %s", after.Raw)
 	}
+	// Someone else now registers the address Tina gave up. Google still
+	// signs Tina in to the account her Google ID is linked to (the lookup
+	// used to prefer the account found by email, and then failed for good).
+	signUp(t, e, "tenant", "tina@example.com", "Other Person")
+	still := google(g.idToken(t, now(), "g-1", "tina@example.com", true), nil).Must(t, http.StatusOK)
+	if u := still.Body["user"].(map[string]any); u["id"] != linked.Body["user"].(map[string]any)["id"] {
+		t.Fatalf("Google sign-in when another account has the old address: %s", still.Raw)
+	}
 
 	e.Set(settings.FeatureGoogleSignIn, false)
 	if r := google(gita, nil); r.Code() != "FEATURE_OFF" {
@@ -184,5 +195,78 @@ func TestPasswordResetAndPrefs(t *testing.T) {
 	}
 	if r := u.Do(http.MethodPatch, "/me/notifications", map[string]any{"enabled": []string{}}, "").Must(t, http.StatusOK); len(r.Body["enabled"].([]any)) != 0 {
 		t.Fatalf("everything off: %s", r.Raw)
+	}
+}
+
+// TestPushTokenBelongsToOneSession covers two people using one phone. The
+// first signs out while offline, so the server still has their session and
+// the phone's push token; the second signs in on the same phone. From then
+// on the token belongs to the second session only.
+//
+// Before, both sessions kept it, and the first person's notifications (new
+// leads, plan and payment notices) went on arriving on the second's phone.
+func TestPushTokenBelongsToOneSession(t *testing.T) {
+	e := apptest.New(t)
+	ctx := context.Background()
+	first := signUp(t, e, "tenant", "tara@example.com", "Tara Sen")
+	second := signUp(t, e, "tenant", "omar@example.com", "Omar Khan")
+	register := func(c *apptest.Client, token string) {
+		t.Helper()
+		c.Do(http.MethodPost, "/me/devices", map[string]string{"pushToken": token, "platform": "android"}, "").Must(t, http.StatusNoContent)
+	}
+	holders := func(token string) []string {
+		t.Helper()
+		rows, err := e.App.D.Pool.Query(ctx, `SELECT u.email FROM profile.devices d JOIN identity.users u ON u.id = d.user_id
+			WHERE d.push_token = $1 ORDER BY u.email`, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emails, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			t.Fatal(err)
+		}
+		return emails
+	}
+	register(first, "phone-1")
+	register(second, "phone-1")
+	if got := holders("phone-1"); len(got) != 1 || got[0] != "omar@example.com" {
+		t.Fatalf("the phone's token belongs to %v, want the last sign-in only", got)
+	}
+	// A session's own token is replaced, and another phone is untouched.
+	register(first, "phone-2")
+	register(second, "phone-1")
+	if a, b := holders("phone-1"), holders("phone-2"); len(a) != 1 || len(b) != 1 || a[0] != "omar@example.com" || b[0] != "tara@example.com" {
+		t.Fatalf("tokens: phone-1 %v, phone-2 %v", a, b)
+	}
+}
+
+// TestCodeRequestIsRetriedAfterAFailedSend covers the app trying a code
+// request again, with the same idempotency key, after the mail provider
+// failed: the code is sent on the second try.
+//
+// Before, the key was kept from the failed try, so the second try answered
+// "sent" and no code ever arrived.
+func TestCodeRequestIsRetriedAfterAFailedSend(t *testing.T) {
+	e := apptest.New(t)
+	signUp(t, e, "tenant", "tara@example.com", "Tara Sen")
+	e.Advance(2 * time.Minute)
+	c := e.Client("/v1")
+	key := apptest.Key()
+	form := map[string]any{"purpose": "signIn", "email": "tara@example.com"}
+	sent := len(e.Mail.Sent)
+	e.Mail.Down = true
+	if r := c.Do(http.MethodPost, "/auth/email/otp", form, key); r.Status < 500 {
+		t.Fatalf("code request while mail is down: %d %s", r.Status, r.Raw)
+	}
+	e.Mail.Down = false
+	e.Advance(2 * time.Minute)
+	c.Do(http.MethodPost, "/auth/email/otp", form, key).Must(t, http.StatusNoContent)
+	if len(e.Mail.Sent) != sent+1 {
+		t.Fatalf("%d emails after the second try, want the code", len(e.Mail.Sent)-sent)
+	}
+	// The same key again is the same request: answered, and not sent twice.
+	c.Do(http.MethodPost, "/auth/email/otp", form, key).Must(t, http.StatusNoContent)
+	if len(e.Mail.Sent) != sent+1 {
+		t.Fatalf("%d emails after a repeat of the request, want one", len(e.Mail.Sent)-sent)
 	}
 }

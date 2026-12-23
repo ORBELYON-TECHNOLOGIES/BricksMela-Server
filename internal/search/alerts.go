@@ -28,6 +28,7 @@ func (AlertArgs) InsertOpts() river.InsertOpts {
 		UniqueOpts: river.UniqueOpts{ByArgs: true, ByPeriod: 10 * time.Minute}}
 }
 
+// AlertWorker runs AlertArgs jobs.
 type AlertWorker struct {
 	river.WorkerDefaults[AlertArgs]
 	S *Service
@@ -65,6 +66,8 @@ func (w *AlertWorker) Work(ctx context.Context, job *river.Job[AlertArgs]) error
 			continue
 		}
 		if _, ok, err := s.d.KV.Daily(ctx, "alerts:"+userID, st.Int(settings.AlertsPerDay)); err != nil {
+			// Not sent: the mark goes, so the job's next try alerts this user.
+			_ = s.d.KV.Del(context.WithoutCancel(ctx), "alert:"+userID+":"+job.Args.ListingID)
 			return err
 		} else if !ok {
 			continue
@@ -101,6 +104,7 @@ func (WarmArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, UniqueOpts: river.UniqueOpts{ByPeriod: 50 * time.Second}}
 }
 
+// WarmWorker runs WarmArgs jobs.
 type WarmWorker struct {
 	river.WorkerDefaults[WarmArgs]
 	S *Service

@@ -322,16 +322,20 @@ func (s *Snapshot) value(key string) any {
 	return d.Default
 }
 
+// Bool returns the current value of a switch, or its default when it was
+// never changed. An unknown key panics: keys are constants of this package.
 func (s *Snapshot) Bool(key string) bool {
 	b, _ := s.value(key).(bool)
 	return b
 }
 
+// Int returns the current value of a number setting; see Bool.
 func (s *Snapshot) Int(key string) int {
 	n, _ := s.value(key).(int)
 	return n
 }
 
+// String returns the current value of a text setting; see Bool.
 func (s *Snapshot) String(key string) string {
 	v, _ := s.value(key).(string)
 	return v
@@ -399,6 +403,8 @@ type Store struct {
 	cur  atomic.Pointer[Snapshot]
 }
 
+// NewStore returns a Store whose snapshot holds the defaults; Load reads the
+// saved values.
 func NewStore(pool *pgxpool.Pool) *Store {
 	s := &Store{pool: pool}
 	s.cur.Store(&Snapshot{values: map[string]any{}})

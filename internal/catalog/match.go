@@ -12,7 +12,7 @@ type Match struct {
 	Places []*Place
 	// Corrected is the first place's name when the words were not found as
 	// typed (a typing slip, another script or an older name), for "Showing
-	// results for …". Empty when they were.
+	// results for <name>". Empty when they were.
 	Corrected string
 	// Strong: the first place matches the words themselves or a known other
 	// name of it, not only by typo tolerance.

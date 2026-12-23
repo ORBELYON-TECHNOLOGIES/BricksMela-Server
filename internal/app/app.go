@@ -396,7 +396,7 @@ func cors(origins []string) func(http.Handler) http.Handler {
 	}
 }
 
-// ---------------------------------------------------------------- worker
+// Worker
 
 // Runner works one job from its stored arguments (used by the worker and,
 // step by step, by tests).
@@ -473,6 +473,7 @@ type PurgeArgs struct{}
 func (PurgeArgs) Kind() string                 { return "privacy.purge" }
 func (PurgeArgs) InsertOpts() river.InsertOpts { return river.InsertOpts{Queue: jobs.QueueDefault} }
 
+// PurgeWorker runs PurgeArgs jobs.
 type PurgeWorker struct {
 	river.WorkerDefaults[PurgeArgs]
 	D *core.Deps
@@ -569,6 +570,7 @@ func (HousekeepingArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault}
 }
 
+// HousekeepingWorker runs HousekeepingArgs jobs.
 type HousekeepingWorker struct {
 	river.WorkerDefaults[HousekeepingArgs]
 	D *core.Deps

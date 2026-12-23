@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"context"
 	"net/http"
 	"time"
 
@@ -67,7 +68,8 @@ func (s *Service) handleRequestCode(w http.ResponseWriter, r *http.Request) erro
 	}
 	// A retried request (same Idempotency-Key) never sends a second code; the
 	// same key for a different request is refused, not silently dropped.
-	if key, err := httpx.IdempotencyKey(r); err == nil {
+	key, keyErr := httpx.IdempotencyKey(r)
+	if keyErr == nil {
 		// Only what says whose code it is: the form's password stays out.
 		hash, err := httpx.RequestHash([]string{in.Purpose, in.Email})
 		if err != nil {
@@ -93,6 +95,11 @@ func (s *Service) handleRequestCode(w http.ResponseWriter, r *http.Request) erro
 		p = &pr
 	}
 	if err := s.RequestCode(r.Context(), in.Purpose, in.SignUp, in.Email, p); err != nil {
+		if keyErr == nil {
+			// No code went out, so the key must not answer the app's next
+			// try with "already sent".
+			_ = s.d.KV.Del(context.WithoutCancel(r.Context()), "idem:otp:"+key)
+		}
 		return err
 	}
 	return httpx.NoContent(w)

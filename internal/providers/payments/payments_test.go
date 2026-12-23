@@ -94,6 +94,14 @@ func TestRazorpayWebhooks(t *testing.T) {
 			t.Errorf("a failed payment: %+v", ev)
 		}
 	}
+	// An authorised payment is a hold, not money taken: it stays pending
+	// until Razorpay reports the capture.
+	held := []byte(`{"event":"payment.authorized","payload":{"payment":{"entity":{"id":"pay_9","order_id":"order_9","amount":11800,
+		"currency":"INR","status":"authorized"}}}}`)
+	ev, err = r.Webhook(http.Header{"X-Razorpay-Signature": {sign("ws", string(held))}}, held)
+	if err != nil || ev.Kind != EventPayment || ev.Payment.Status != Pending {
+		t.Fatalf("an authorised payment: %+v %v", ev, err)
+	}
 }
 
 func TestRazorpayCalls(t *testing.T) {
@@ -145,13 +153,13 @@ func TestRazorpayCalls(t *testing.T) {
 		t.Fatalf("order payments: %v %v", pays, err)
 	}
 	// Refunds: the same reference twice refunds once.
-	id1, err := r.Refund(ctx, RefundRequest{PaymentID: "pay_1", AmountPaise: 500, Reference: "rf_abc"})
-	if err != nil || id1 != "rfnd_1" || last["amount"].(float64) != 500 || last["receipt"] != "rf_abc" {
-		t.Fatalf("refund: %v %v %v", id1, err, last)
+	refundID, err := r.Refund(ctx, RefundRequest{PaymentID: "pay_1", AmountPaise: 500, Reference: "rf_abc"})
+	if err != nil || refundID != "rfnd_1" || last["amount"].(float64) != 500 || last["receipt"] != "rf_abc" {
+		t.Fatalf("refund: %v %v %v", refundID, err, last)
 	}
-	id2, err := r.Refund(ctx, RefundRequest{PaymentID: "pay_1", AmountPaise: 500, Reference: "rf_abc"})
-	if err != nil || id2 != id1 || len(refunds) != 1 {
-		t.Fatalf("a repeated refund must not refund again: %v %v %d", id2, err, len(refunds))
+	repeatID, err := r.Refund(ctx, RefundRequest{PaymentID: "pay_1", AmountPaise: 500, Reference: "rf_abc"})
+	if err != nil || repeatID != refundID || len(refunds) != 1 {
+		t.Fatalf("a repeated refund must not refund again: %v %v %d", repeatID, err, len(refunds))
 	}
 	if _, err := r.Refund(ctx, RefundRequest{PaymentID: "pay_1", AmountPaise: 1, Reference: strings.Repeat("x", 41)}); err == nil {
 		t.Fatal("a reference Razorpay would refuse must fail before calling it")
@@ -264,13 +272,13 @@ func TestCashfreeCalls(t *testing.T) {
 		pays[1].Status != Failed || pays[1].OrderRef != "o1" {
 		t.Fatalf("confirm: %+v %v", pays, err)
 	}
-	id1, err := c.Refund(ctx, RefundRequest{OrderRef: "o1", PaymentID: "885", AmountPaise: 5000, Reference: "rf_1"})
-	if err != nil || id1 != "9000" || last["refund_amount"] != json.Number("50.00") {
-		t.Fatalf("refund: %v %v %v", id1, err, last)
+	refundID, err := c.Refund(ctx, RefundRequest{OrderRef: "o1", PaymentID: "885", AmountPaise: 5000, Reference: "rf_1"})
+	if err != nil || refundID != "9000" || last["refund_amount"] != json.Number("50.00") {
+		t.Fatalf("refund: %v %v %v", refundID, err, last)
 	}
-	id2, err := c.Refund(ctx, RefundRequest{OrderRef: "o1", PaymentID: "885", AmountPaise: 5000, Reference: "rf_1"})
-	if err != nil || id2 != id1 || len(refunds) != 1 {
-		t.Fatalf("a repeated refund must not refund again: %v %v", id2, err)
+	repeatID, err := c.Refund(ctx, RefundRequest{OrderRef: "o1", PaymentID: "885", AmountPaise: 5000, Reference: "rf_1"})
+	if err != nil || repeatID != refundID || len(refunds) != 1 {
+		t.Fatalf("a repeated refund must not refund again: %v %v", repeatID, err)
 	}
 
 	// Subscriptions: a mandate on an inline periodic plan whose
@@ -299,12 +307,12 @@ func TestCashfreeCalls(t *testing.T) {
 	}
 	// A subscription payment is refunded through its subscription, by its
 	// merchant payment ID, idempotently.
-	id3, err := c.Refund(ctx, RefundRequest{SubscriptionRef: "s1", PaymentID: "772", AmountPaise: 11800, Reference: "rf_2"})
+	subscriptionRefundID, err := c.Refund(ctx, RefundRequest{SubscriptionRef: "s1", PaymentID: "772", AmountPaise: 11800, Reference: "rf_2"})
 	if err != nil || last["payment_id"] != "pid-charge" || last["subscription_id"] != "s1" {
-		t.Fatalf("subscription refund: %v %v %v", id3, err, last)
+		t.Fatalf("subscription refund: %v %v %v", subscriptionRefundID, err, last)
 	}
-	if id4, err := c.Refund(ctx, RefundRequest{SubscriptionRef: "s1", PaymentID: "772", AmountPaise: 11800, Reference: "rf_2"}); err != nil || id4 != id3 {
-		t.Fatalf("a repeated subscription refund must not refund again: %v %v", id4, err)
+	if repeatSubscriptionID, err := c.Refund(ctx, RefundRequest{SubscriptionRef: "s1", PaymentID: "772", AmountPaise: 11800, Reference: "rf_2"}); err != nil || repeatSubscriptionID != subscriptionRefundID {
+		t.Fatalf("a repeated subscription refund must not refund again: %v %v", repeatSubscriptionID, err)
 	}
 	if _, err := c.Refund(ctx, RefundRequest{SubscriptionRef: "s1", PaymentID: "999", AmountPaise: 1, Reference: "rf_3"}); err == nil {
 		t.Fatal("refund of a payment not in the subscription")

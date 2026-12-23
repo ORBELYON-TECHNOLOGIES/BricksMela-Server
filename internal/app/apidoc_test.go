@@ -264,7 +264,7 @@ func renderAPIReference(routes []*docRoute) []byte {
 	w("  table says so.")
 	w("- **Response headers.** `X-Request-Id` on every response; `Server-Timing: app;dur=<ms>`, the")
 	w("  time the server spent; `Retry-After` (seconds) when the answer is \"wait and try again\".")
-	w("- **Errors.** One format: `{\"error\":{\"code\":\"…\",\"message\":\"…\",\"requestId\":\"…\",\"fields\":{…}}}`.")
+	w("- **Errors.** One format: `{\"error\":{\"code\":\"...\",\"message\":\"...\",\"requestId\":\"...\",\"fields\":{...}}}`.")
 	w("  `fields` is present only for errors about named fields. Codes are listed below.")
 	w("- **Idempotency-Key.** 16 to 128 visible ASCII characters. A route marked \"required\" answers")
 	w("  400 `BAD_REQUEST` without it. Creating an order (`POST /v1/orders`), tagging a listing")

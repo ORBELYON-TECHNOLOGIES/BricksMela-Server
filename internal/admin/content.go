@@ -54,7 +54,7 @@ func (h *Handlers) handleProviders(w http.ResponseWriter, r *http.Request) error
 		return apperr.Field("playProductId", "Use letters, digits, dots, dashes or underscores.")
 	}
 	code := chi.URLParam(r, "code")
-	err := h.write(r.Context(), "prices", "edit", in.TOTP, func(tx pgx.Tx, st *Staff) error {
+	err := h.writeConfirmed(r.Context(), "prices", "edit", in.TOTP, func(tx pgx.Tx, st *Staff) error {
 		var oldPlay, oldRzp string
 		err := tx.QueryRow(r.Context(), `SELECT play_product_id, razorpay_plan_id FROM billing.plans WHERE code = $1 FOR UPDATE`, code).
 			Scan(&oldPlay, &oldRzp)
@@ -94,7 +94,7 @@ func (h *Handlers) handlePlaySynced(w http.ResponseWriter, r *http.Request) erro
 		return err
 	}
 	code := chi.URLParam(r, "code")
-	err := h.write(r.Context(), "prices", "edit", in.TOTP, func(tx pgx.Tx, st *Staff) error {
+	err := h.writeConfirmed(r.Context(), "prices", "edit", in.TOTP, func(tx pgx.Tx, st *Staff) error {
 		tag, err := tx.Exec(r.Context(), `UPDATE billing.prices SET play_synced = true WHERE plan_code = $1
 			AND version = (SELECT max(version) FROM billing.prices WHERE plan_code = $1)`, code)
 		if err != nil {
@@ -230,7 +230,7 @@ func (h *Handlers) handleTicketCategories(w http.ResponseWriter, r *http.Request
 	if err := checkTicketCategories(in.Items); err != nil {
 		return err
 	}
-	err := h.write(r.Context(), "content", "edit", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "content", "edit", func(tx pgx.Tx, st *Staff) error {
 		for i, it := range in.Items {
 			if _, err := tx.Exec(r.Context(), `INSERT INTO content.ticket_categories (code, label, position, active) VALUES ($1, $2, $3, $4)
 				ON CONFLICT (code) DO UPDATE SET label = excluded.label, position = excluded.position, active = excluded.active`,
@@ -356,7 +356,7 @@ func (h *Handlers) handleDecidePlaceRequest(w http.ResponseWriter, r *http.Reque
 	if !ids.Valid(id) {
 		return apperr.New(apperr.NotFound)
 	}
-	err := h.write(r.Context(), "content", "edit", "-", func(tx pgx.Tx, st *Staff) error {
+	err := h.write(r.Context(), "content", "edit", func(tx pgx.Tx, st *Staff) error {
 		var name string
 		err := tx.QueryRow(r.Context(), `UPDATE catalog.place_requests SET status = $2, decided_by = $3, decided_at = $4, updated_at = $4
 			WHERE id = $1 RETURNING name`, id, in.Status, st.ID, h.d.Now()).Scan(&name)

@@ -3,6 +3,7 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -113,24 +114,22 @@ func TestUnreadableSecretFileIsRefused(t *testing.T) {
 }
 
 // The version is BM_VERSION when the deployment gives one, and otherwise the
-// version written into the binary when it was built ("dev" for a plain
-// build; the Dockerfile sets it with -ldflags).
+// version of the source tree the binary was built from (the VERSION file).
 func TestVersionComesFromTheBuildUnlessGiven(t *testing.T) {
 	baseEnv(t)
+	built := BuildVersion()
+	if !regexp.MustCompile(`^[0-9]+\.[0-9]+\.[0-9]+$`).MatchString(built) {
+		t.Fatalf("the VERSION file holds %q, not a version such as 1.0.0", built)
+	}
 	c, err := Load()
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || c.Version != built {
+		t.Fatalf("no BM_VERSION: version %q, built as %q, %v", c.Version, built, err)
 	}
-	if BuildVersion() != "dev" || c.Version != "dev" {
-		t.Fatalf("a plain build: built as %q, version %q", BuildVersion(), c.Version)
-	}
-	buildVersion = "1.4.0"
-	t.Cleanup(func() { buildVersion = "dev" })
-	if c, err = Load(); err != nil || c.Version != "1.4.0" {
-		t.Fatalf("a stamped build: version %q, %v", c.Version, err)
-	}
-	t.Setenv("BM_VERSION", "1.4.1")
-	if c, err = Load(); err != nil || c.Version != "1.4.1" || BuildVersion() != "1.4.0" {
+	// A deployment that names another version: reported as given, and the
+	// binary still says what it was built as.
+	const given = "0.0.0"
+	t.Setenv("BM_VERSION", given)
+	if c, err = Load(); err != nil || c.Version != given || BuildVersion() != built {
 		t.Fatalf("BM_VERSION given: version %q, built as %q, %v", c.Version, BuildVersion(), err)
 	}
 }

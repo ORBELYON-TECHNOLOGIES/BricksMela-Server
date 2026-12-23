@@ -179,8 +179,8 @@ func readPincodeCSV(src io.Reader) ([][]any, error) {
 			continue
 		}
 		var lat, lng *float64
-		if la, err1 := strconv.ParseFloat(get(cLat), 64); err1 == nil {
-			if lo, err2 := strconv.ParseFloat(get(cLng), 64); err2 == nil && la >= 6 && la <= 37.5 && lo >= 68 && lo <= 97.5 {
+		if la, latErr := strconv.ParseFloat(get(cLat), 64); latErr == nil {
+			if lo, lngErr := strconv.ParseFloat(get(cLng), 64); lngErr == nil && la >= 6 && la <= 37.5 && lo >= 68 && lo <= 97.5 {
 				lat, lng = &la, &lo
 			}
 		}

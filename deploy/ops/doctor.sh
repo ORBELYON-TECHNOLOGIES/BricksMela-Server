@@ -6,6 +6,8 @@
 #   bm doctor app [version]   what a deploy needs (bm deploy runs this first)
 #   bm doctor monitoring      what the monitoring services need
 #   ... --quiet               shows only what is missing
+#   ... --before-release      leaves out what "bm release" makes itself: the
+#                             images and the logins of the database roles
 #
 # It ends with an error when something of the stage asked for is missing.
 # The API is the final judge of its own settings and refuses to start with
@@ -15,13 +17,18 @@
 require_docker "$@"
 
 quiet=false
+before_release=false
 words=()
 for word in "$@"; do
-  if [[ "$word" == --quiet ]]; then quiet=true; else words+=("$word"); fi
+  case "$word" in
+    --quiet)          quiet=true ;;
+    --before-release) before_release=true ;;
+    *)                words+=("$word") ;;
+  esac
 done
 stage="${words[0]:-all}"
 version="${words[1]:-}"
-case "$stage" in all|data|app|monitoring) ;; *) die "usage: bm doctor [data|app|monitoring] [version] [--quiet]" ;; esac
+case "$stage" in all|data|app|monitoring) ;; *) die "usage: bm doctor [data|app|monitoring] [version] [--quiet] [--before-release]" ;; esac
 if $quiet; then step() { :; }; fi
 
 missing=0
@@ -42,6 +49,7 @@ need_setting() {
 }
 
 need_image() {
+  $before_release && return 0
   if docker image inspect "$1" >/dev/null 2>&1; then good "image $1"; else bad "image $1" "$2"; fi
 }
 
@@ -50,11 +58,11 @@ check_data() {
   if docker compose version >/dev/null 2>&1; then good "Docker and Compose"; else bad "Docker and Compose" "ops/provision.sh docker"; fi
   need_file "$ENV_FILE" "deploy/bricksmela.env" "bm env init"
   local name
-  for name in db_password db_owner_url redis_password redis_url; do
+  for name in db_password db_owner_url redis_password redis_url redis_acl; do
     need_file "$SECRETS_DIR/$name" "secret $name" "bm secrets"
   done
   need_file "$SECRETS_DIR/pgbackrest.env" "backup settings (secrets/pgbackrest.env)" "bm backup configure"
-  need_image "$POSTGRES_IMAGE" "bm build <version>"
+  need_image "$POSTGRES_IMAGE" "bm build"
 
   local free_gb
   free_gb="$(df --output=avail -BG "$DEPLOY_DIR" | awk 'NR == 2 { sub("G", ""); print $1 }')"
@@ -64,19 +72,15 @@ check_data() {
 check_app() {
   step "API, worker and Nginx"
   local name
-  [[ -n "$version" ]] || version="$(release_version 2>/dev/null || true)"
-  if [[ -n "$version" ]]; then
-    need_image "bricksmela-backend:$version" "bm build $version"
-    need_image "bricksmela-safety:$version" "bm build $version"
-  else
-    bad "a built version" "bm build <version>"
-  fi
+  [[ -n "$version" ]] || version="$(release_version)"
+  need_image "bricksmela-backend:$version" "bm build"
+  need_image "bricksmela-safety:$version" "bm build"
 
   # Made on the server.
   for name in token_seed field_key index_key support_email_secret; do
     need_file "$SECRETS_DIR/$name" "secret $name" "bm secrets"
   done
-  need_file "$SECRETS_DIR/db_url" "secret db_url (the application's database role)" "bm db roles"
+  $before_release || need_file "$SECRETS_DIR/db_url" "secret db_url (the application's database role)" "bm db roles"
   # Given by the owner, from each provider's dashboard.
   for name in r2_access_key r2_secret_key zeptomail_token whatsapp_token turnstile_secret google_service_account.json; do
     need_file "$SECRETS_DIR/$name" "secret $name" "bm secret $name"
@@ -120,7 +124,7 @@ check_app() {
 check_monitoring() {
   step "Monitoring"
   need_file "$SECRETS_DIR/grafana_admin_password" "secret grafana_admin_password" "bm secrets"
-  need_file "$SECRETS_DIR/db_monitor_password" "secret db_monitor_password" "bm db roles"
+  $before_release || need_file "$SECRETS_DIR/db_monitor_password" "secret db_monitor_password" "bm db roles"
   need_file "$SECRETS_DIR/redis_exporter.json" "secret redis_exporter.json" "bm secrets"
   need_file "$SECRETS_DIR/alertmanager.yml" "secrets/alertmanager.yml (where alerts are sent)" \
     "bm alerts telegram   (or, for email: bm secret alertmanager.yml)"
@@ -148,4 +152,4 @@ if [[ $missing -gt 0 ]]; then
   printf '\n%s%d missing.%s Nothing was changed.\n' "$c_red" "$missing" "$c_off"
   exit 1
 fi
-if $quiet; then ok "pre-flight check passed"; else printf '\n%sReady.%s\n' "$c_green" "$c_off"; fi
+if $quiet; then ok "pre-flight check passed ($stage)"; else printf '\n%sReady.%s\n' "$c_green" "$c_off"; fi

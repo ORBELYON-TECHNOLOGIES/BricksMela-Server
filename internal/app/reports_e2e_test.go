@@ -189,3 +189,58 @@ func TestReportsQueueAndReviewModeration(t *testing.T) {
 		}
 	}
 }
+
+// TestReportsOfItemsThatChanged covers two cases around reports. A reported
+// review that its author then deletes leaves the staff list working (one such
+// row used to fail the whole list). And a listing that was not Live when the
+// reports hid it goes back to what it was when staff dismiss them, not to
+// Live: here one paused by its publisher.
+func TestReportsOfItemsThatChanged(t *testing.T) {
+	e := apptest.New(t)
+	seedPlace(t, e)
+	owner := signUp(t, e, "owner", "owner@example.com", "Sunil Ghosh")
+	id := publishListing(t, e, owner, "Sunil Ghosh")
+	tenant := signUp(t, e, "tenant", "tina@example.com", "Tina Paul")
+	buy(t, e, tenant, "tenant7")
+	verifyWhatsApp(t, e, tenant, "9123456780")
+	tenant.Do(http.MethodPost, "/listings/"+id+"/tag", map[string]any{"shareCall": true, "consent": true}, apptest.Key()).Must(t, http.StatusOK)
+	review := tenant.Do(http.MethodPost, "/listings/"+id+"/reviews", map[string]any{"stars": 2, "text": "Not as shown."}, "").
+		Must(t, http.StatusOK).Body["id"].(string)
+	reporters := []*apptest.Client{
+		signUp(t, e, "tenant", "r1@example.com", "Asha Roy"),
+		signUp(t, e, "tenant", "r2@example.com", "Bina Das"),
+		signUp(t, e, "tenant", "r3@example.com", "Chandan Pal"),
+	}
+	reporters[0].Do(http.MethodPost, "/reports", map[string]string{"target": "review", "targetId": review, "reason": "offensive"}, "").
+		Must(t, http.StatusNoContent)
+	super := staff(t, e, "owner@bricksmela.com", "Owner Admin", true, nil)
+	if n := len(super.c.Do(http.MethodGet, "/reports", nil, "").Must(t, http.StatusOK).Body["items"].([]any)); n != 1 {
+		t.Fatalf("%d reported items, want the review", n)
+	}
+	tenant.Do(http.MethodDelete, "/listings/"+id+"/reviews", nil, "").Must(t, http.StatusNoContent)
+	if n := len(super.c.Do(http.MethodGet, "/reports", nil, "").Must(t, http.StatusOK).Body["items"].([]any)); n != 0 {
+		t.Fatalf("%d reported items after the review was deleted", n)
+	}
+
+	// The publisher pauses the listing; three reports then suspend it.
+	owner.Do(http.MethodPatch, "/me/listings/"+id, map[string]any{"action": "pause"}, "").Must(t, http.StatusOK)
+	for _, c := range reporters {
+		c.Do(http.MethodPost, "/reports", map[string]string{"target": "listing", "targetId": id, "reason": "fake"}, "").Must(t, http.StatusNoContent)
+	}
+	status := func() string {
+		t.Helper()
+		var s string
+		if err := e.App.D.Pool.QueryRow(context.Background(), `SELECT status FROM listing.listings WHERE id = $1`, id).Scan(&s); err != nil {
+			t.Fatal(err)
+		}
+		return s
+	}
+	if s := status(); s != "suspended" {
+		t.Fatalf("after three reports: %s", s)
+	}
+	super.c.Do(http.MethodPost, "/reports/listing/"+id+"/decision", map[string]string{"decision": "dismissed"}, "").Must(t, http.StatusNoContent)
+	if s := status(); s != "pausedByPublisher" {
+		t.Fatalf("after the reports were dismissed: %s, want it paused as the publisher left it", s)
+	}
+	e.Client("/v1").Do(http.MethodGet, "/listings/"+id, nil, "").Must(t, http.StatusNotFound)
+}

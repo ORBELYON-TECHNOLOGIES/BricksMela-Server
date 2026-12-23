@@ -124,3 +124,88 @@ func TestPublisherSuspensionAndPlanRenewal(t *testing.T) {
 	}
 	guest.Do(http.MethodGet, "/listings/"+lid, nil, "").Must(t, http.StatusOK)
 }
+
+// TestHiddenListingsThroughAPlanEnd covers listings that were not Live when
+// an auto-renew plan ended (BR-15, section 5.9). One suspended by reports is
+// kept, not deleted: when staff dismiss the reports it waits for the plan
+// like the publisher's other listings, and renewing brings it back. One the
+// publisher had paused comes back paused after renewing, not Live.
+func TestHiddenListingsThroughAPlanEnd(t *testing.T) {
+	e := apptest.New(t)
+	seedPlace(t, e)
+	guest := e.Client("/v1")
+	reporters := []*apptest.Client{
+		signUp(t, e, "tenant", "r1@example.com", "Asha Roy"),
+		signUp(t, e, "tenant", "r2@example.com", "Bina Das"),
+		signUp(t, e, "tenant", "r3@example.com", "Chandan Pal"),
+	}
+	owner := signUp(t, e, "owner", "sunil@example.com", "Sunil Ghosh")
+	id := publishListing(t, e, owner, "Sunil Ghosh")
+	// autoRenewPlan buys an auto-renew plan and turns auto-renew off, so
+	// nothing renews it during the test: at its end listings are paused.
+	autoRenewPlan := func() {
+		t.Helper()
+		o := order(t, owner, "publisher7", true, []string{"cashfree"}).Must(t, http.StatusOK)
+		e.Cashfree.Authorize(checkout(t, o)["subscriptionRef"].(string))
+		if s := confirmOrder(t, owner, o.Body["id"].(string)); s != "success" {
+			t.Fatalf("auto-renew plan: %s", s)
+		}
+		owner.Do(http.MethodPatch, "/me/subscriptions", map[string]any{"audience": "publisher", "autoRenew": false}, "").Must(t, http.StatusOK)
+	}
+	status := func() string {
+		t.Helper()
+		return owner.Do(http.MethodGet, "/me/listings/"+id, nil, "").Must(t, http.StatusOK).Body["status"].(string)
+	}
+	endPlan := func() {
+		t.Helper()
+		ent := owner.Do(http.MethodGet, "/me/subscriptions?audience=publisher", nil, "").Must(t, http.StatusOK).Body["entitlement"].(map[string]any)
+		ends, err := time.Parse(time.RFC3339Nano, ent["endsAt"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.Advance(ends.Sub(e.Clock.Now()) + time.Hour)
+		e.Periodic(billing.ExpireArgs{})
+	}
+
+	// Suspended by reports when the plan ends.
+	autoRenewPlan()
+	for _, c := range reporters {
+		c.Do(http.MethodPost, "/reports", map[string]string{"target": "listing", "targetId": id, "reason": "fake"}, "").Must(t, http.StatusNoContent)
+	}
+	if s := status(); s != "suspended" {
+		t.Fatalf("after three reports: %s", s)
+	}
+	endPlan()
+	if s := status(); s != "suspended" {
+		t.Fatalf("a suspended listing at the end of an auto-renew plan: %s (want it kept, still suspended)", s)
+	}
+	// Staff sign in now: a session from before the plan's days would have ended.
+	super := staff(t, e, "owner@bricksmela.com", "Owner Admin", true, nil)
+	super.c.Do(http.MethodPost, "/reports/listing/"+id+"/decision", map[string]any{"decision": "dismissed"}, "").Must(t, http.StatusNoContent)
+	if s := status(); s != "pausedPlanExpired" {
+		t.Fatalf("reports dismissed with no plan: %s (want it waiting for the plan)", s)
+	}
+	guest.Do(http.MethodGet, "/listings/"+id, nil, "").Must(t, http.StatusNotFound)
+	buy(t, e, owner, "publisher7")
+	e.RunJobs()
+	if s := status(); s != "live" {
+		t.Fatalf("after renewing: %s", s)
+	}
+	guest.Do(http.MethodGet, "/listings/"+id, nil, "").Must(t, http.StatusOK)
+
+	// Paused by its publisher when the plan ends.
+	autoRenewPlan()
+	owner.Do(http.MethodPatch, "/me/listings/"+id, map[string]any{"action": "pause"}, "").Must(t, http.StatusOK)
+	endPlan()
+	if s := status(); s != "pausedPlanExpired" {
+		t.Fatalf("a paused listing at the end of an auto-renew plan: %s", s)
+	}
+	buy(t, e, owner, "publisher7")
+	e.RunJobs()
+	if s := status(); s != "pausedByPublisher" {
+		t.Fatalf("after renewing: %s (want it paused as the publisher left it)", s)
+	}
+	guest.Do(http.MethodGet, "/listings/"+id, nil, "").Must(t, http.StatusNotFound)
+	owner.Do(http.MethodPatch, "/me/listings/"+id, map[string]any{"action": "resume"}, "").Must(t, http.StatusOK)
+	guest.Do(http.MethodGet, "/listings/"+id, nil, "").Must(t, http.StatusOK)
+}

@@ -63,14 +63,14 @@ func TestRazorpayRenewals(t *testing.T) {
 		return payID
 	}
 	// The renewal: one new order, the plan extended by 7 days.
-	pay1 := charged("evt_ren_1", total)
+	renewalPayment := charged("evt_ren_1", total)
 	after, n, _ := state()
 	if n != orders+1 || after.Sub(before) != 7*24*time.Hour {
 		t.Fatalf("after a renewal: %d paid orders (was %d), end moved by %s, want +1 and 7 days", n, orders, after.Sub(before))
 	}
 	// Razorpay repeats the event, with its ID and with a new one: once only.
-	send("evt_ren_1", pay1, total)
-	send("evt_ren_1_again", pay1, total)
+	send("evt_ren_1", renewalPayment, total)
+	send("evt_ren_1_again", renewalPayment, total)
 	if end, m, _ := state(); m != n || !end.Equal(after) {
 		t.Fatalf("a repeated renewal: %d paid orders (want %d), end %v (want %v)", m, n, end, after)
 	}

@@ -31,6 +31,7 @@ type fakePlay struct {
 	subs     map[string]map[string]any // token -> subscriptionsv2
 	acks     []string
 	ackDown  bool // Google refuses acknowledgements (an outage)
+	cancels  []string
 }
 
 func newFakePlay(t *testing.T) (*fakePlay, *httptest.Server) {
@@ -58,6 +59,21 @@ func newFakePlay(t *testing.T) (*fakePlay, *httptest.Server) {
 			if s, ok := f.subs[token]; ok {
 				s["acknowledgementState"] = "ACKNOWLEDGEMENT_STATE_ACKNOWLEDGED"
 			}
+			_, _ = w.Write([]byte("{}"))
+		case r.Method == http.MethodPost && strings.HasPrefix(path, "/purchases/subscriptionsv2/tokens/") && strings.HasSuffix(path, ":cancel"):
+			var in struct {
+				Context struct {
+					Type string `json:"cancellationType"`
+				} `json:"cancellationContext"`
+			}
+			token = strings.TrimSuffix(token, ":cancel")
+			sub, ok := f.subs[token]
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Context.Type != "USER_REQUESTED_STOP_RENEWALS" || !ok {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			f.cancels = append(f.cancels, token)
+			sub["lineItems"].([]map[string]any)[0]["autoRenewingPlan"] = map[string]any{"autoRenewEnabled": false}
 			_, _ = w.Write([]byte("{}"))
 		case strings.HasPrefix(path, "/purchases/products/"):
 			p, ok := f.products[token]
@@ -188,11 +204,11 @@ func TestGooglePlayPurchases(t *testing.T) {
 
 	// The same purchase token cannot pay for a second order.
 	omar := signUp(t, e, "tenant", "omar@example.com", "Omar Khan")
-	id2 := order(omar)
+	secondOrder := order(omar)
 	play.mu.Lock()
 	play.products["tok-1"]["obfuscatedExternalAccountId"] = ""
 	play.mu.Unlock()
-	if r := confirm(omar, id2, "tok-1").Must(t, http.StatusOK); r.Body["state"] != "reconciliationRequired" {
+	if r := confirm(omar, secondOrder, "tok-1").Must(t, http.StatusOK); r.Body["state"] != "reconciliationRequired" {
 		t.Fatalf("reused purchase token: %s", r.Raw)
 	}
 
@@ -349,6 +365,34 @@ func TestGooglePlayPurchases(t *testing.T) {
 	}
 	if state != "success" || entStatus != "active" || renews || ends() != second {
 		t.Fatalf("expired Play subscription: order %s, plan %s, renews %v, ends %v", state, entStatus, renews, ends())
+	}
+
+	// Google's first period can be longer than the plan's days (a month of
+	// 31 days): the plan runs to the day Google has it paid up to.
+	lina := signUp(t, e, "tenant", "lina@example.com", "Lina Bose")
+	lid := lina.Do(http.MethodPost, "/orders", map[string]any{"planCode": "tenant30", "channel": "googlePlay", "autoRenew": true}, apptest.Key()).
+		Must(t, http.StatusOK).Body["id"].(string)
+	subscription("sub-31", "GPA.31", lid, "tenant_30_days", 31*24*time.Hour)
+	if r := confirm(lina, lid, "sub-31").Must(t, http.StatusOK); r.Body["state"] != "success" {
+		t.Fatalf("Play subscription: %s", r.Raw)
+	}
+	var paidUntil time.Time
+	if err := e.App.D.Pool.QueryRow(context.Background(), `SELECT ends_at FROM billing.entitlements WHERE user_id = $1`,
+		userID(t, e, "lina@example.com")).Scan(&paidUntil); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := paidUntil.In(ist).Format(time.DateOnly), e.Clock.Now().Add(31*24*time.Hour).In(ist).Format(time.DateOnly); got != want {
+		t.Fatalf("the plan ends on %s, Google has it paid up to %s", got, want)
+	}
+
+	// Turning auto-renew off is passed to Google, which takes the payments.
+	// Before, it was only noted here, and Google went on charging.
+	off := lina.Do(http.MethodPatch, "/me/subscriptions", map[string]any{"audience": "tenant", "autoRenew": false}, "").Must(t, http.StatusOK)
+	play.mu.Lock()
+	cancels := append([]string(nil), play.cancels...)
+	play.mu.Unlock()
+	if len(cancels) != 1 || cancels[0] != "sub-31" || off.Body["entitlement"].(map[string]any)["autoRenew"] != false {
+		t.Fatalf("auto-renew off: cancelled at Google %v, answer %s", cancels, off.Raw)
 	}
 }
 

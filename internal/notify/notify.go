@@ -11,6 +11,7 @@ import (
 	"html"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -24,7 +25,8 @@ import (
 	"bricksmela/backend/internal/providers/messaging"
 )
 
-// Notification types the user can switch on or off (bm_api NotificationType).
+// Types are the notification types the user can switch on or off (bm_api
+// NotificationType).
 var Types = []string{"leads", "listingStatus", "plan", "availability", "reviews", "savedSearch", "support", "refunds"}
 
 // PushArgs is one push to every device of a user.
@@ -120,7 +122,7 @@ func UserEmailTx(ctx context.Context, d *core.Deps, tx pgx.Tx, userID, subject, 
 	return EmailTx(ctx, d, tx, EmailArgs{To: email, Name: name, Subject: subject, Text: text})
 }
 
-// ---------------------------------------------------------------- workers
+// Workers
 
 // PushWorker sends a push to each of the user's devices, honouring their
 // preferences, promotional consent and quiet hours.
@@ -169,8 +171,19 @@ func (w *PushWorker) Work(ctx context.Context, job *river.Job[PushArgs]) error {
 		devices = append(devices, dv)
 	}
 	rows.Close()
+	// When one device fails the job is tried again, and only for the
+	// devices that have not had the message: those that have are noted.
+	// Without Redis the note is lost and a device may get it twice, as
+	// before; a second copy is better than none.
+	sentKey := func(session string) string { return "push:sent:" + strconv.FormatInt(job.ID, 10) + ":" + session }
 	var failed error
+	var sent []string
 	for _, dv := range devices {
+		if job.Attempt > 1 {
+			if _, done, err := d.KV.Get(ctx, sentKey(dv.session)); err == nil && done {
+				continue
+			}
+		}
 		err := d.Push.Send(ctx, messaging.Push{Token: dv.token, Title: a.Title, Body: a.Body, Data: a.Data})
 		switch {
 		case errors.Is(err, messaging.ErrInvalidRecipient):
@@ -181,10 +194,21 @@ func (w *PushWorker) Work(ctx context.Context, job *river.Job[PushArgs]) error {
 			return nil
 		case err != nil:
 			failed = err
+		default:
+			sent = append(sent, dv.session)
+		}
+	}
+	if failed != nil {
+		for _, session := range sent {
+			_ = d.KV.Set(context.WithoutCancel(ctx), sentKey(session), []byte{1}, pushSentTTL)
 		}
 	}
 	return failed
 }
+
+// pushSentTTL outlasts the retries of one push job (five attempts with
+// River's back-off take a few minutes).
+const pushSentTTL = 6 * time.Hour
 
 // TextWorker sends one WhatsApp or SMS notification to the user's verified
 // number (SMS prefers the separate calling number), honouring the same

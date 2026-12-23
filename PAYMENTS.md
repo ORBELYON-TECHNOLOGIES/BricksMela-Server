@@ -21,13 +21,13 @@ is sent anywhere else.
 
 ```
 app / admin
-   │
+   |
 billing.Service      orders, confirmation, fulfilment, refunds, renewals, invoices
-   │
+   |
 payments.Gateways    the active gateway (BM_PAYMENT_GATEWAY) + every registered
-   │                 adapter, for orders they already hold
-payments.Gateway     Cashfree (active) · Razorpay (registered, inactive)
-   │
+   |                 adapter, for orders they already hold
+payments.Gateway     Cashfree (active), Razorpay (registered, inactive)
+   |
 shared               billing.orders/payments/invoices, webhook_events (replay),
                      reconciliation job, duplicate-payment refunds, audit events
 ```
@@ -179,7 +179,7 @@ needed:
     gateway refuses every attempt, the refund goes to the finance queue;
     approving it there refunds that one payment only. The order, its plan
     and its invoice stay as they are, and no credit note is issued.
-  - Each refund has a stable reference (`dup_…`, `rf_…`), and one order can
+  - Each refund has a stable reference (`dup_...`, `rf_...`), and one order can
     hold one refund per payment.
   - A promo code's total and per-user limits are checked again, under a
     lock, when the order is settled.
@@ -236,7 +236,7 @@ All against local stand-ins of the gateways; no real sandbox, no live money.
 | Backend race detector `go test -race ./...` | 24/24 packages pass, no data races |
 | `go vet`, `gofmt`, `staticcheck` | clean |
 | `gosec` | clean (exit 0) |
-| Migrations up → down to 0 → up, fresh database | pass (version 15) |
+| Migrations up, down to 0, up again, on a fresh database | pass (version 15) |
 | Contract fixtures refreshed (`BM_WRITE_FIXTURES=1`) | app and admin fixtures now record Cashfree |
 | `flutter analyze` (whole workspace) | no issues |
 | Public app tests | 213 pass |

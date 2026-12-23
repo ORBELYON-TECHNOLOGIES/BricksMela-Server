@@ -3,7 +3,8 @@
 # connection secrets. Run once, after the first "bm migrate".
 #
 #   bm db roles            gives a login to each role whose secret is missing
-#   bm db roles --rotate   new passwords for both (then: bm deploy <version>)
+#   bm db roles --rotate   new passwords for both, and starts the services
+#                          that use them afresh, one at a time
 #
 # bricksmela_app      the API and the worker. Migration 00020 creates it
 #                     without a login: it reads and writes rows and owns
@@ -85,7 +86,26 @@ SQL
 fi
 unset password
 
-if $rotate && [[ -n "$(release_current)" ]]; then
-  echo "    The running services still hold the old passwords: bm deploy $(release_current)"
-  echo "    and for the exporter: bm restart postgres-exporter"
+# A service reads its password when it starts, so one that is running still
+# holds the old one: its open connections go on working, and every new one
+# would be refused. Each is started afresh here, one at a time. The second
+# API instance answers while the first one starts, so the site stays up.
+start_afresh() {
+  local service="$1"
+  service_running "$service" || return 0
+  step "Starting $service afresh with the new password"
+  compose up -d --no-deps --force-recreate "$service"
+  case "$service" in
+    api1|api2)
+      wait_ready "$service" || die "$service did not become ready: bm logs $service"
+      if service_running nginx; then compose exec -T nginx nginx -s reload; fi
+      ;;
+  esac
+  ok "$service is running"
+}
+if $set_app; then
+  for service in api1 api2 worker; do start_afresh "$service"; done
+fi
+if $set_monitor; then
+  start_afresh postgres-exporter
 fi

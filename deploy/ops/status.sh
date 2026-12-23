@@ -14,10 +14,10 @@ if [[ -n "$current" ]]; then
 else
   echo "    nothing has been deployed yet"
 fi
-echo "    checkout    commit $(repo_commit)"
+echo "    checkout    $(source_version)   commit $(repo_commit)"
 
 step "Containers"
-if [[ -f "$ENV_FILE" && -f "$SECRETS_DIR/pgbackrest.env" ]] && release_version >/dev/null 2>&1; then
+if [[ -f "$ENV_FILE" && -f "$SECRETS_DIR/pgbackrest.env" ]] && (release_version) >/dev/null 2>&1; then
   compose ps --all --format 'table {{.Service}}\t{{.State}}\t{{.Status}}\t{{.Image}}'
   step "API readiness"
   for api in api1 api2; do

@@ -83,7 +83,7 @@ func run() error {
 	}
 	slog.Info("api listening", "addr", cfg.HTTPAddr, "env", cfg.Env, "version", cfg.Version, "built", config.BuildVersion(),
 		"startup_ms", time.Since(started).Milliseconds())
-	if b := config.BuildVersion(); b != "dev" && b != cfg.Version {
+	if b := config.BuildVersion(); b != cfg.Version {
 		slog.Warn("BM_VERSION is not the version this binary was built as", "version", cfg.Version, "built", b)
 	}
 	// On a stop signal: not ready at once, then requests in flight finish.

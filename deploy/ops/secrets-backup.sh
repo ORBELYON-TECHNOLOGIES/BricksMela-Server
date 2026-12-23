@@ -99,7 +99,11 @@ restore_copy() {
 
   umask 077
   stage="$(mktemp -d "$DEPLOY_DIR/.restore.XXXXXX")"
-  decrypt "$file" | tar -xzf - -C "$stage" --no-same-owner
+  # -p keeps the permissions each file had on the old server. The containers
+  # read most secrets as their own unprivileged users, so those files are
+  # readable by all inside a folder only the admin user can enter; without
+  # -p the umask would close them and no service could start.
+  decrypt "$file" | tar -xzpf - -C "$stage" --no-same-owner
   rmdir "$SECRETS_DIR" "$CERTS_DIR" 2>/dev/null || true
   for item in secrets certs bricksmela.env; do
     [[ -e "$stage/$item" ]] && mv "$stage/$item" "$DEPLOY_DIR/$item"

@@ -127,7 +127,7 @@ func (s *Service) UploadURLs(ctx context.Context, p auth.Principal, listingID st
 	return out, err
 }
 
-// ---------------------------------------------------------------- jobs
+// Jobs
 
 // PhotoProcessArgs checks one uploaded photo.
 type PhotoProcessArgs struct {
@@ -157,10 +157,10 @@ type CoverSyncArgs struct {
 
 func (CoverSyncArgs) Kind() string { return "listing.coverSync" }
 
-// Not a unique job: River counts a running or just-finished job as the
-// duplicate, so a status change in the same moment (live, then paused) would
-// queue nothing and leave the public cover out of step. The job is cheap
-// when there is nothing to change.
+// InsertOpts does not make the job unique: River counts a running or
+// just-finished job as the duplicate, so a status change in the same moment
+// (live, then paused) would queue nothing and leave the public cover out of
+// step. The job is cheap when there is nothing to change.
 func (CoverSyncArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueDefault, MaxAttempts: 10}
 }
@@ -341,6 +341,11 @@ func (w *PhotoSafetyWorker) Work(ctx context.Context, job *river.Job[PhotoSafety
 		if l.Status == domain.PendingReview && s.Reviewer != nil {
 			return s.Reviewer.Recheck(ctx, tx, l)
 		}
+		// On a published listing the result decides whether the photo is
+		// shown, and it may be the cover.
+		if domain.InSearch(l.Status) {
+			return s.d.Jobs.InsertTx(ctx, tx, CoverSyncArgs{ListingID: l.ID}, nil)
+		}
 		return nil
 	})
 	if err == nil {
@@ -508,17 +513,26 @@ func (w *CoverWorker) Work(ctx context.Context, job *river.Job[CoverSyncArgs]) e
 	want := ""
 	var objectKey string
 	if domain.InSearch(l.Status) {
+		// The cover is public: the chosen cover photo if it passed the
+		// safety check or a moderator, else the first photo that did.
+		order := make([]string, 0, len(l.Content.Photos))
 		if c := l.Content.Cover(); c != nil {
-			var key *string
-			err := s.d.Pool.QueryRow(ctx, `SELECT object_key FROM media.photos WHERE id::text = $1 AND listing_id = $2 AND state = 'ready'`,
-				c.ID, l.ID).Scan(&key)
-			if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-				return err
-			}
-			if key != nil {
-				objectKey = *key
-				want = "covers/" + l.ID + "/" + c.ID + ".webp"
-			}
+			order = append(order, c.ID)
+		}
+		for _, ph := range l.Content.Photos {
+			order = append(order, ph.ID)
+		}
+		var id, key *string
+		err := s.d.Pool.QueryRow(ctx, `SELECT p.id::text, p.object_key FROM media.photos p
+			JOIN unnest($2::text[]) WITH ORDINALITY AS o(id, n) ON o.id = p.id::text
+			WHERE p.listing_id = $1 AND p.state = 'ready' AND p.safety_status = 'ok' AND p.object_key IS NOT NULL
+			ORDER BY o.n LIMIT 1`, l.ID, order).Scan(&id, &key)
+		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+			return err
+		}
+		if key != nil {
+			objectKey = *key
+			want = "covers/" + l.ID + "/" + *id + ".webp"
 		}
 	}
 	current := ""

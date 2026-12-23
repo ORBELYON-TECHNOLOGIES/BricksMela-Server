@@ -91,6 +91,11 @@ func (s *Service) CreateTag(ctx context.Context, p auth.Principal, listingID, ke
 		if !domain.InSearch(l.Status) {
 			return apperr.New(apperr.NotFound)
 		}
+		// A Tag is a lead for someone else's listing. On one's own it would
+		// be a lead to oneself and, with it, the right to review it.
+		if l.PublisherID == p.UserID {
+			return apperr.Msg(apperr.Forbidden, "This is your own listing.")
+		}
 		optionLabel, err := roomOptionLabel(l, in.RoomOptionID)
 		if err != nil {
 			return err
@@ -288,7 +293,8 @@ func (s *Service) Tagged(ctx context.Context, p auth.Principal) ([]map[string]an
 		previews[pv.ID] = pv
 	}
 	ratings := map[string]int{}
-	rr, err := s.d.Pool.Query(ctx, `SELECT listing_id::text, stars FROM engagement.reviews WHERE tenant_id = $1 AND listing_id = ANY ($2::uuid[])`,
+	rr, err := s.d.Pool.Query(ctx, `SELECT listing_id::text, stars FROM engagement.reviews
+		WHERE tenant_id = $1 AND listing_id = ANY ($2::uuid[]) AND withdrawn_at IS NULL`,
 		p.UserID, listingIDs)
 	if err != nil {
 		return nil, err
@@ -318,7 +324,7 @@ func (s *Service) Tagged(ctx context.Context, p auth.Principal) ([]map[string]an
 	return out, nil
 }
 
-// ---------------------------------------------------------------- reviews
+// Reviews
 
 // Review is one review (bm_api reviewFromJson).
 type Review struct {
@@ -333,6 +339,7 @@ type Review struct {
 	Reply       *ReviewReply `json:"reply"`
 }
 
+// ReviewReply is the publisher's reply to a review.
 type ReviewReply struct {
 	Text string    `json:"text"`
 	At   time.Time `json:"at"`
@@ -364,7 +371,7 @@ func scanReviews(rows pgx.Rows, viewerID string) ([]Review, error) {
 }
 
 func (s *Service) listingReviews(ctx context.Context, q db.Querier, listingID, viewerID string) ([]Review, error) {
-	rows, err := q.Query(ctx, reviewSelect+` WHERE r.listing_id = $1 AND (r.status = 'visible' OR r.tenant_id::text = $2)
+	rows, err := q.Query(ctx, reviewSelect+` WHERE r.listing_id = $1 AND r.withdrawn_at IS NULL AND (r.status = 'visible' OR r.tenant_id::text = $2)
 		ORDER BY r.created_at DESC LIMIT 50`, listingID, viewerID)
 	if err != nil {
 		return nil, err
@@ -425,12 +432,17 @@ func (s *Service) SaveReview(ctx context.Context, p auth.Principal, listingID st
 			return apperr.Msg(apperr.Forbidden, "You can review a property after you Tag it.")
 		}
 		now := s.d.Now()
-		_, err = tx.Exec(ctx, `INSERT INTO engagement.reviews (id, listing_id, tenant_id, lead_id, stars, text, status, created_at, updated_at)
+		// A review staff hid does not come back by being written again,
+		// whether it was edited or deleted first (the deleted one is kept
+		// as withdrawn): the new text waits for staff.
+		var stored string
+		err = tx.QueryRow(ctx, `INSERT INTO engagement.reviews (id, listing_id, tenant_id, lead_id, stars, text, status, created_at, updated_at)
 			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)
 			ON CONFLICT (listing_id, tenant_id) DO UPDATE SET stars = excluded.stars, text = excluded.text,
 				status = CASE WHEN engagement.reviews.status = 'hidden' THEN 'flagged' ELSE excluded.status END,
-				lead_id = excluded.lead_id, updated_at = excluded.updated_at`,
-			ids.New(), listingID, p.UserID, tag.LeadID, stars, body, status, now)
+				lead_id = excluded.lead_id, updated_at = excluded.updated_at, withdrawn_at = NULL
+			RETURNING status`,
+			ids.New(), listingID, p.UserID, tag.LeadID, stars, body, status, now).Scan(&stored)
 		if err != nil {
 			return err
 		}
@@ -446,6 +458,11 @@ func (s *Service) SaveReview(ctx context.Context, p auth.Principal, listingID st
 			return err
 		}
 		out = &list[0]
+		// The publisher hears of a review that is shown. One that waits for
+		// staff is not announced: it may never be shown.
+		if stored != "visible" {
+			return nil
+		}
 		var publisher, name string
 		if err := tx.QueryRow(ctx, `SELECT publisher_id::text, name FROM listing.listings WHERE id = $1`, listingID).Scan(&publisher, &name); err != nil {
 			return err
@@ -466,12 +483,24 @@ func (s *Service) DeleteReview(ctx context.Context, p auth.Principal, listingID 
 	}
 	ch := &search.Changes{}
 	err := db.Tx(ctx, s.d.Pool, func(tx pgx.Tx) error {
-		tag, err := tx.Exec(ctx, `DELETE FROM engagement.reviews WHERE listing_id = $1 AND tenant_id = $2`, listingID, p.UserID)
+		tag, err := tx.Exec(ctx, `DELETE FROM engagement.reviews
+			WHERE listing_id = $1 AND tenant_id = $2 AND status <> 'hidden' AND withdrawn_at IS NULL`, listingID, p.UserID)
 		if err != nil {
 			return err
 		}
 		if tag.RowsAffected() == 0 {
-			return apperr.New(apperr.NotFound)
+			// A review staff hid is deleted for its author and everyone
+			// else: the text and the reply go. The empty row stays, so that
+			// writing the review again does not undo the staff's decision.
+			tag, err = tx.Exec(ctx, `UPDATE engagement.reviews SET withdrawn_at = $3, updated_at = $3, text = '',
+					reply_text = NULL, reply_at = NULL, reply_status = NULL
+				WHERE listing_id = $1 AND tenant_id = $2 AND status = 'hidden' AND withdrawn_at IS NULL`, listingID, p.UserID, s.d.Now())
+			if err != nil {
+				return err
+			}
+			if tag.RowsAffected() == 0 {
+				return apperr.New(apperr.NotFound)
+			}
 		}
 		return s.refreshRating(ctx, tx, ch, listingID)
 	})
@@ -508,7 +537,7 @@ func (s *Service) Reply(ctx context.Context, p auth.Principal, reviewID, body st
 	err = db.Tx(ctx, s.d.Pool, func(tx pgx.Tx) error {
 		var publisher string
 		err := tx.QueryRow(ctx, `SELECT l.publisher_id::text FROM engagement.reviews r JOIN listing.listings l ON l.id = r.listing_id
-			WHERE r.id = $1 FOR UPDATE OF r`, reviewID).Scan(&publisher)
+			WHERE r.id = $1 AND r.withdrawn_at IS NULL FOR UPDATE OF r`, reviewID).Scan(&publisher)
 		if errors.Is(err, pgx.ErrNoRows) || (err == nil && publisher != p.UserID) {
 			return apperr.New(apperr.NotFound)
 		}
@@ -541,6 +570,13 @@ func (s *Service) Reply(ctx context.Context, p auth.Principal, reviewID, body st
 // refreshRating recomputes a listing's rating from visible reviews and keeps
 // search in step.
 func (s *Service) refreshRating(ctx context.Context, tx pgx.Tx, ch *search.Changes, listingID string) error {
+	// The listing is locked before its reviews are counted. Counted first,
+	// two reviews saved at the same moment would each wait for the other's
+	// lock holding a count that leaves the other review out, and the later
+	// one would write a rating of one review for a listing that has two.
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM listing.listings WHERE id = $1 FOR UPDATE`, listingID); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `UPDATE listing.listings l SET rating_avg = coalesce(r.avg, 0), rating_count = r.n
 		FROM (SELECT avg(stars)::numeric(3,2) AS avg, count(*) AS n FROM engagement.reviews WHERE listing_id = $1 AND status = 'visible') r
 		WHERE l.id = $1`, listingID); err != nil {
@@ -556,7 +592,7 @@ func (s *Service) refreshRating(ctx context.Context, tx pgx.Tx, ch *search.Chang
 	return nil
 }
 
-// ---------------------------------------------------------------- reports
+// Reports
 
 // ReportedNote marks a listing suspended by user reports, so dismissing the
 // reports restores exactly those.
@@ -590,7 +626,7 @@ func (s *Service) Report(ctx context.Context, p auth.Principal, target, targetID
 		var exists bool
 		q := `SELECT EXISTS (SELECT 1 FROM listing.listings WHERE id = $1 AND status <> 'deleted' AND publisher_id <> $2)`
 		if target == "review" {
-			q = `SELECT EXISTS (SELECT 1 FROM engagement.reviews WHERE id = $1 AND tenant_id <> $2)`
+			q = `SELECT EXISTS (SELECT 1 FROM engagement.reviews WHERE id = $1 AND tenant_id <> $2 AND withdrawn_at IS NULL)`
 		}
 		if err := tx.QueryRow(ctx, q, targetID, p.UserID).Scan(&exists); err != nil {
 			return err

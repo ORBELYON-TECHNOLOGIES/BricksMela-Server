@@ -34,7 +34,11 @@ func Email(v string) (string, bool) {
 	if len(v) > EmailMax || !emailRe.MatchString(v) {
 		return "", false
 	}
-	if _, err := mail.ParseAddress(v); err != nil {
+	// Only the bare address. The same mailbox written with a display name,
+	// in angle brackets, with a comment or with a quoted name would be a
+	// second account for one address, and a way back in for a blocked one.
+	addr, err := mail.ParseAddress(v)
+	if err != nil || addr.Name != "" || addr.Address != v {
 		return "", false
 	}
 	return v, true

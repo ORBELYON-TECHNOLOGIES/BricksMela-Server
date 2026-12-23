@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"bricksmela/backend/internal/apptest"
 	"bricksmela/backend/internal/platform/settings"
@@ -148,5 +149,104 @@ func TestSMSCodeReady(t *testing.T) {
 	num = tenant.Do(http.MethodPost, "/listings/"+id+"/reveal-number", nil, "").Must(t, http.StatusOK)
 	if num.Body["phone"] != "+919830012345" {
 		t.Fatalf("reveal after removal: %s", num.Raw)
+	}
+}
+
+// TestLeadSharesOnlyWhatTheTenantChose covers TAG-01 for a tenant with a
+// separate calling number: a lead shared on WhatsApp only does not give the
+// publisher the calling number, and a lead shared for calls only does not
+// give the WhatsApp number.
+func TestLeadSharesOnlyWhatTheTenantChose(t *testing.T) {
+	e := apptest.New(t)
+	seedPlace(t, e)
+	e.Set(settings.FeatureSMSOtp, true)
+	owner := signUp(t, e, "owner", "owner@example.com", "Sunil Ghosh")
+	id := publishListing(t, e, owner, "Sunil Ghosh")
+
+	// Two tenants, each with a WhatsApp number and a separate calling number.
+	tenantWith := func(email, name, whatsapp, calling string) *apptest.Client {
+		c := signUp(t, e, "tenant", email, name)
+		buy(t, e, c, "tenant7")
+		verifyWhatsApp(t, e, c, whatsapp)
+		c.Do(http.MethodPost, "/me/calling-number", map[string]string{"number": calling}, "").Must(t, http.StatusNoContent)
+		c.Do(http.MethodPost, "/me/calling-number/confirm", map[string]string{"number": calling, "code": e.Texts.SMSCode("91" + calling)}, "").
+			Must(t, http.StatusOK)
+		return c
+	}
+	onWhatsApp := tenantWith("tina@example.com", "Tina Paul", "9123456780", "9811122233")
+	onCalls := tenantWith("ravi@example.com", "Ravi Sen", "9123456781", "9811122244")
+	onWhatsApp.Do(http.MethodPost, "/listings/"+id+"/tag", map[string]any{"shareWhatsApp": true, "consent": true}, apptest.Key()).Must(t, http.StatusOK)
+	onCalls.Do(http.MethodPost, "/listings/"+id+"/tag", map[string]any{"shareCall": true, "consent": true}, apptest.Key()).Must(t, http.StatusOK)
+
+	leads := owner.Do(http.MethodGet, "/me/dashboard/leads", nil, "").Must(t, http.StatusOK)
+	shared := map[string]map[string]any{}
+	for _, it := range leads.Body["items"].([]any) {
+		m := it.(map[string]any)
+		if m["shareWhatsApp"] == true {
+			shared["WhatsApp only"] = m
+		} else {
+			shared["calls only"] = m
+		}
+	}
+	if len(shared) != 2 {
+		t.Fatalf("leads: %s", leads.Raw)
+	}
+	for how, want := range map[string][2]any{
+		// "phone" is always filled: the apps show a lead without it as withdrawn.
+		"WhatsApp only": {"+919123456780", "+919123456780"},
+		"calls only":    {"+919811122244", nil},
+	} {
+		if got := shared[how]; got["phone"] != want[0] || got["whatsapp"] != want[1] {
+			t.Fatalf("shared for %s: lead %v, want phone %v and whatsapp %v", how, got, want[0], want[1])
+		}
+	}
+	for _, number := range []string{"9811122233", "9123456781"} {
+		if strings.Contains(string(leads.Raw), number) {
+			t.Fatalf("a number the tenant did not share (%s) reached the publisher: %s", number, leads.Raw)
+		}
+	}
+}
+
+// TestSMSSignInNeedsARecentProof covers a number that was verified long ago.
+// By then the operator may have given it to someone else, so it no longer
+// signs in until its holder verifies it again; and a number verified on a
+// later account signs in to that one. A sign-in is itself a new proof.
+//
+// Before, a number verified once opened the oldest account that held it,
+// for ever.
+func TestSMSSignInNeedsARecentProof(t *testing.T) {
+	e := apptest.New(t)
+	e.Set(settings.FeatureSMSOtp, true)
+	first := signUp(t, e, "tenant", "tina@example.com", "Tina Paul")
+	verifyWhatsApp(t, e, first, "9830012345")
+	guest := e.Client("/v1")
+	signInBySMS := func() string {
+		t.Helper()
+		guest.Do(http.MethodPost, "/auth/phone/otp", map[string]string{"number": "9830012345"}, "").Must(t, http.StatusNoContent)
+		s := guest.Do(http.MethodPost, "/auth/phone/verify", map[string]string{"number": "9830012345", "code": e.Texts.SMSCode("919830012345")}, "").
+			Must(t, http.StatusOK)
+		c := e.Client("/v1")
+		c.Access = s.Body["accessToken"].(string)
+		return c.Do(http.MethodGet, "/me", nil, "").Must(t, http.StatusOK).Body["email"].(string)
+	}
+	// 80 days after the number was verified it signs in, and that sign-in
+	// keeps it good for the 80 days after.
+	for range 2 {
+		e.Advance(80 * 24 * time.Hour)
+		if who := signInBySMS(); who != "tina@example.com" {
+			t.Fatalf("signed in as %s", who)
+		}
+	}
+	e.Advance(100 * 24 * time.Hour)
+	before := len(e.Texts.Sent)
+	guest.Do(http.MethodPost, "/auth/phone/otp", map[string]string{"number": "9830012345"}, "").Must(t, http.StatusNoContent)
+	if len(e.Texts.Sent) != before {
+		t.Fatal("a sign-in code went to a number last proved 100 days ago")
+	}
+	// Its holder today verifies it on their own account: it signs in there.
+	later := signUp(t, e, "tenant", "nita@example.com", "Nita Sen")
+	verifyWhatsApp(t, e, later, "9830012345")
+	if who := signInBySMS(); who != "nita@example.com" {
+		t.Fatalf("the number signed in as %s, the account that verified it long ago", who)
 	}
 }

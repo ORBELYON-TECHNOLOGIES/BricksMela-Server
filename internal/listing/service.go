@@ -35,8 +35,12 @@ type Reviewer interface {
 	// Recheck runs the automatic checks again for a listing waiting in
 	// review (a photo safety result arrived); its place in the queue stays.
 	Recheck(ctx context.Context, tx pgx.Tx, l *Listing) error
+	// TextFlags are the automatic flags raised by the words of a listing.
+	TextFlags(ctx context.Context, q db.Querier, c *domain.Content) ([]string, error)
 }
 
+// Service is the listing module: drafts, the form, photos, the declaration
+// and the life cycle of a listing.
 type Service struct {
 	d        *core.Deps
 	ids      *identity.Service
@@ -45,6 +49,8 @@ type Service struct {
 	Reviewer Reviewer
 }
 
+// New builds the listing module and registers what it does when an account
+// is closed.
 func New(d *core.Deps, ident *identity.Service, ent *billing.Entitlements, loc *catalog.Locations) *Service {
 	s := &Service{d: d, ids: ident, ent: ent, loc: loc}
 	ident.OnClose(s.closeAccount)
@@ -145,7 +151,7 @@ func (s *Service) owned(ctx context.Context, tx pgx.Tx, id, publisherID string) 
 	return l, nil
 }
 
-// ---------------------------------------------------------------- transitions
+// Transitions
 
 // Transition changes a listing's status if section 5.9 allows it, records
 // the history, keeps search in step, starts a waiting publisher plan on the
@@ -165,7 +171,11 @@ func (s *Service) Transition(ctx context.Context, tx pgx.Tx, ch *search.Changes,
 	if firstLive {
 		l.PublishedAt = &now
 	}
-	if to == domain.Live && (from == domain.PendingReview || from == domain.PausedNotConfirmed || from == domain.LiveNotConfirmed) {
+	// Going live starts the availability check afresh, from wherever the
+	// listing comes: a listing relisted, resumed, restored by staff or
+	// brought back by a renewed plan would otherwise carry a reminder from
+	// before it left search and be paused again within the hour.
+	if to == domain.Live && (from == domain.LiveNotConfirmed || !domain.InSearch(from)) {
 		l.LastConfirmedAt, l.ReminderSentAt = &now, nil
 	}
 	if _, err := tx.Exec(ctx, `UPDATE listing.listings SET status = $2, previous_status = $3, status_note = $4,
@@ -331,7 +341,7 @@ func deref(t *time.Time, d time.Time) time.Time {
 	return *t
 }
 
-// ---------------------------------------------------------------- account and plan effects
+// Account and plan effects
 
 // closeAccount deletes every listing of a closed account (deleted or banned).
 func (s *Service) closeAccount(ctx context.Context, tx pgx.Tx, userID, reason string) error {
@@ -393,7 +403,12 @@ func (s *Service) PublisherPlanEnded(ctx context.Context, tx pgx.Tx, userID stri
 			return err
 		}
 		to := domain.Deleted
-		if autoRenew && l.Status != domain.Suspended {
+		if autoRenew {
+			if l.Status == domain.Suspended {
+				// It stays suspended, with everything it holds. Restore
+				// sees the missing plan when the suspension is lifted.
+				continue
+			}
 			to = domain.PausedPlanExpired
 		}
 		if !domain.Allowed(l.Status, to) {
@@ -438,25 +453,7 @@ func (s *Service) PublisherPlanRestored(ctx context.Context, tx pgx.Tx, userID s
 		if err != nil {
 			return err
 		}
-		to := domain.Live
-		if l.PreviousStatus != nil && *l.PreviousStatus == domain.PendingReview {
-			// Never published: it goes back to the queue, not straight live.
-			if _, err := tx.Exec(ctx, `UPDATE listing.listings SET status = 'pendingReview', previous_status = 'pausedPlanExpired', paused_until = NULL WHERE id = $1`, id); err != nil {
-				return err
-			}
-			if _, err := tx.Exec(ctx, `INSERT INTO listing.history (listing_id, from_status, to_status, actor, note, at)
-				VALUES ($1, 'pausedPlanExpired', 'pendingReview', 'system', 'plan renewed', $2)`, id, s.d.Now()); err != nil {
-				return err
-			}
-			l.Status = domain.PendingReview
-			if s.Reviewer != nil {
-				if err := s.Reviewer.Enqueue(ctx, tx, l); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		if err := s.Transition(ctx, tx, ch, l, to, "system", "plan renewed"); err != nil {
+		if err := s.Restore(ctx, tx, ch, l, "system", "plan renewed", "plan renewed"); err != nil {
 			return err
 		}
 		if _, err := tx.Exec(ctx, `UPDATE listing.listings SET paused_until = NULL WHERE id = $1`, id); err != nil {
@@ -466,6 +463,79 @@ func (s *Service) PublisherPlanRestored(ctx context.Context, tx pgx.Tx, userID s
 	// After the commit: bumped before it, a search in the gap would cache
 	// the old rows under the new version.
 	db.AfterCommit(tx, func() { ch.Publish(ctx, s.d.KV) })
+	return nil
+}
+
+// Restore puts a listing that was hidden (suspended, or paused for an expired
+// plan) back to the status it had before it was hidden, with history
+// (section 5.9):
+//
+//   - One that was in search goes Live again.
+//   - One that was waiting for review goes back to the queue.
+//   - Any other status is put back as it was. A listing that was never
+//     approved, was rented, or was paused by its publisher does not become
+//     Live because something else about it was undone.
+//   - Without a publisher plan (it ended while the listing was suspended)
+//     the listing waits as "paused, plan expired" for the usual number of
+//     days, and renewing returns it to that same earlier status.
+//
+// liveNote is the status note of a listing that goes Live; historyNote says
+// why, in the listing's history.
+func (s *Service) Restore(ctx context.Context, tx pgx.Tx, ch *search.Changes, l *Listing, actor, liveNote, historyNote string) error {
+	from := l.Status
+	// The status before it was hidden. A listing can be hidden twice over
+	// (paused for its plan, then suspended), so the history is read back to
+	// the last change that came from a status that is not a hidden one.
+	var before *string
+	err := tx.QueryRow(ctx, `SELECT from_status FROM listing.history
+		WHERE listing_id = $1 AND to_status IN ('suspended', 'pausedPlanExpired')
+			AND from_status NOT IN ('suspended', 'pausedPlanExpired')
+		ORDER BY id DESC LIMIT 1`, l.ID).Scan(&before)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return err
+	}
+	was := domain.Live
+	if before != nil && *before != "" {
+		was = *before
+	}
+	planned, err := s.ent.PublisherCanSubmit(ctx, tx, l.PublisherID)
+	if err != nil {
+		return err
+	}
+	if planned && domain.InSearch(was) {
+		// A listing that is live again has no pause counting down.
+		if _, err := tx.Exec(ctx, `UPDATE listing.listings SET paused_until = NULL WHERE id = $1`, l.ID); err != nil {
+			return err
+		}
+		return s.Transition(ctx, tx, ch, l, domain.Live, actor, liveNote)
+	}
+	now := s.d.Now()
+	to, previous := was, from
+	var pausedUntil *time.Time
+	if !planned {
+		to, previous = domain.PausedPlanExpired, was
+		until := ist.PlanEnd(now, s.d.S().Int(settings.PausedRetentionDays))
+		pausedUntil = &until
+	}
+	if to == from {
+		return nil
+	}
+	// A pause that is still counting down keeps its date; one put back to
+	// another status has none.
+	if _, err := tx.Exec(ctx, `UPDATE listing.listings SET status = $2, previous_status = $3, status_note = NULL,
+			paused_until = CASE WHEN $4::timestamptz IS NULL THEN NULL WHEN paused_until > $5 THEN paused_until ELSE $4 END,
+			updated_at = $5
+		WHERE id = $1`, l.ID, to, previous, pausedUntil, now); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `INSERT INTO listing.history (listing_id, from_status, to_status, actor, note, at) VALUES ($1, $2, $3, $4, $5, $6)`,
+		l.ID, from, to, actor, historyNote, now); err != nil {
+		return err
+	}
+	l.PreviousStatus, l.Status, l.StatusNote = &previous, to, nil
+	if to == domain.PendingReview && s.Reviewer != nil {
+		return s.Reviewer.Enqueue(ctx, tx, l)
+	}
 	return nil
 }
 
@@ -500,6 +570,29 @@ func (s *Service) SuspendPublisher(ctx context.Context, tx pgx.Tx, userID string
 	return nil
 }
 
+// RestoreReported returns a listing hidden by user reports once staff find
+// no breach. If the publisher's account has been suspended meanwhile, the
+// listing stays hidden with the account and returns when the account does:
+// it is not put back in search for the time of the suspension.
+func (s *Service) RestoreReported(ctx context.Context, tx pgx.Tx, ch *search.Changes, l *Listing, actor, historyNote string) error {
+	var suspended bool
+	if err := tx.QueryRow(ctx, `SELECT status = 'suspended' FROM identity.users WHERE id = $1`, l.PublisherID).Scan(&suspended); err != nil {
+		return err
+	}
+	if !suspended {
+		return s.Restore(ctx, tx, ch, l, actor, "", historyNote)
+	}
+	now := s.d.Now()
+	note := accountSuspendedNote
+	if _, err := tx.Exec(ctx, `UPDATE listing.listings SET status_note = $2, updated_at = $3 WHERE id = $1`, l.ID, note, now); err != nil {
+		return err
+	}
+	l.StatusNote = &note
+	_, err := tx.Exec(ctx, `INSERT INTO listing.history (listing_id, from_status, to_status, actor, note, at) VALUES ($1, $2, $2, $3, $4, $5)`,
+		l.ID, l.Status, actor, historyNote+": hidden with the suspended account", now)
+	return err
+}
+
 // RestorePublisher returns listings hidden by an account suspension to
 // their previous status when the suspension ends.
 func (s *Service) RestorePublisher(ctx context.Context, tx pgx.Tx, userID string) error {
@@ -513,36 +606,13 @@ func (s *Service) RestorePublisher(ctx context.Context, tx pgx.Tx, userID string
 	if err != nil {
 		return err
 	}
-	now := s.d.Now()
 	for _, id := range list {
 		l, err := s.GetForUpdate(ctx, tx, id)
 		if err != nil {
 			return err
 		}
-		prev := domain.Live
-		if l.PreviousStatus != nil {
-			prev = *l.PreviousStatus
-		}
-		if domain.InSearch(prev) || prev == domain.Live {
-			if err := s.Transition(ctx, tx, ch, l, domain.Live, "system", ""); err != nil {
-				return err
-			}
-			continue
-		}
-		// Not a live status: put it back as it was, with history.
-		if _, err := tx.Exec(ctx, `UPDATE listing.listings SET status = $2, previous_status = 'suspended', status_note = NULL, updated_at = $3 WHERE id = $1`,
-			id, prev, now); err != nil {
+		if err := s.Restore(ctx, tx, ch, l, "system", "", "account reinstated"); err != nil {
 			return err
-		}
-		if _, err := tx.Exec(ctx, `INSERT INTO listing.history (listing_id, from_status, to_status, actor, note, at) VALUES ($1, 'suspended', $2, 'system', 'account reinstated', $3)`,
-			id, prev, now); err != nil {
-			return err
-		}
-		if prev == domain.PendingReview && s.Reviewer != nil {
-			l.Status = prev
-			if err := s.Reviewer.Enqueue(ctx, tx, l); err != nil {
-				return err
-			}
 		}
 	}
 	// After the commit: bumped before it, a search in the gap would cache

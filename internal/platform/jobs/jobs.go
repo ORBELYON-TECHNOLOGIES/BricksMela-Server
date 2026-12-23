@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -79,6 +80,10 @@ func NewInsertOnly(pool *pgxpool.Pool) (*Client, error) {
 	return &Client{c: c}, nil
 }
 
+// StopGrace is how long running jobs may take to finish when the worker
+// stops. The worker's stop_grace_period in the compose file is longer.
+const StopGrace = 30 * time.Second
+
 // NewWorker makes a client that also works the queues (the worker program).
 func NewWorker(pool *pgxpool.Pool, workers *river.Workers, periodic []*river.PeriodicJob) (*Client, error) {
 	c, err := river.NewClient(riverpgxv5.New(pool), &river.Config{
@@ -90,6 +95,11 @@ func NewWorker(pool *pgxpool.Pool, workers *river.Workers, periodic []*river.Per
 		Workers:      workers,
 		PeriodicJobs: periodic,
 		Logger:       logger(),
+		// On a stop (a deploy, a restart) jobs that are running get this
+		// long to finish before they are cancelled. Without it River
+		// cancels them at once, and a message or a gateway call that was
+		// already accepted is made again when the job is retried.
+		SoftStopTimeout: StopGrace,
 	})
 	if err != nil {
 		return nil, err
@@ -97,18 +107,23 @@ func NewWorker(pool *pgxpool.Pool, workers *river.Workers, periodic []*river.Per
 	return &Client{c: c}, nil
 }
 
+// InsertTx queues a job in the transaction tx: the job exists only if tx
+// commits.
 func (j *Client) InsertTx(ctx context.Context, tx pgx.Tx, args river.JobArgs, opts *river.InsertOpts) error {
 	_, err := j.c.InsertTx(ctx, tx, args, opts)
 	return err
 }
 
+// Insert queues a job outside a transaction.
 func (j *Client) Insert(ctx context.Context, args river.JobArgs, opts *river.InsertOpts) error {
 	_, err := j.c.Insert(ctx, args, opts)
 	return err
 }
 
+// Start begins working the queues.
 func (j *Client) Start(ctx context.Context) error { return j.c.Start(ctx) }
 
+// Stop lets the jobs in progress finish, then stops working the queues.
 func (j *Client) Stop(ctx context.Context) error { return j.c.Stop(ctx) }
 
 // River exposes the underlying client for the worker program.
