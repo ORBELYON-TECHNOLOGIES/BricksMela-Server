@@ -86,7 +86,10 @@ release_record() {
 release_version() {
   local version
   version="$(release_current)"
-  [[ -n "$version" ]] || version="$(docker image ls bricksmela-backend --format '{{.Tag}}' | awk 'NR == 1')"
+  # Sorted here by build time: the order "docker image ls" prints in is not
+  # the same in every Docker version.
+  [[ -n "$version" ]] || version="$(docker image ls bricksmela-backend --format '{{.CreatedAt}}|{{.Tag}}' \
+    | sort -r | awk -F'|' 'NR == 1 { print $2 }')"
   [[ -n "$version" ]] || die "no version is built yet: bm build <version>"
   printf '%s\n' "$version"
 }
