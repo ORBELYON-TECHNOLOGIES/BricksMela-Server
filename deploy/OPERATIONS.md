@@ -24,7 +24,9 @@ time what is ready and what is missing, with the command that fixes it.
      `bm env set NAME VALUE` fills a setting.
    - `bm backup configure` asks for the R2 account ID, the two backup buckets
      and an R2 token, and makes the two passphrases that encrypt the backups.
-   - Keep an encrypted copy of `deploy/secrets` off the server (sops + age).
+   - Keep an encrypted copy of `deploy/secrets` off the server:
+     `bm secrets export` writes one encrypted file to copy away. Export
+     again whenever a secret, certificate or setting changes.
 3. **Images:** `bm build x.y.z` builds `bricksmela-backend`,
    `bricksmela-safety` and `bricksmela-postgres` from the checked-out source.
    A version is built once; a fix gets the next number.
@@ -136,8 +138,8 @@ traffic for a few seconds.
   shows each run.
 - The alert `WalArchiveStale` fires when WAL has not been archived for 5 minutes.
 - **Restore drill (every quarter, and before launch):**
-  1. On a fresh VPS, run the `provision.sh` phases and restore the copy of
-     `deploy/secrets`.
+  1. On a fresh VPS, run the `provision.sh` phases, clone the repository and
+     restore the copy of the secrets: `bm secrets restore <file>`.
   2. Start only the `postgres` service with an empty volume.
   3. Run `docker compose exec -u postgres postgres pgbackrest --stanza=bricksmela --type=time "--target=YYYY-MM-DD HH:MM:SS+05:30" restore`.
      Without `--type`, it restores up to the latest WAL.
@@ -242,7 +244,7 @@ Check this list at every staff change.
 
 - Secrets live as files in `deploy/secrets/` on the server and are never
   committed (`SERVER.md`, section 6). The copy kept off the server is
-  encrypted (sops + age).
+  made with `bm secrets export`: one file, AES-256 with a passphrase.
 - Rotate them at least yearly, and after any staff change: `bm secret <name>`
   for a provider key, `bm db roles --rotate` for the database logins.
 - After rotating, run `bm deploy` with the version in service so that every

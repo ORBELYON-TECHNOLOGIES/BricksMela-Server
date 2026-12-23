@@ -47,6 +47,9 @@ First setup, in this order
   bm pincodes <file.csv>    loads the India Post PIN code directory
 
 Less often
+  bm secrets export         one encrypted file of the secrets, certificates and
+                            settings, to keep off the server (after any change)
+  bm secrets restore <file> unpacks such a file on a new server
   bm backup info | full | diff | monthly
   bm migrate down-to <schema version>      undoes migrations (drops what they added)
   bm db roles --rotate      new passwords for the database roles
@@ -82,7 +85,12 @@ case "$task" in
 
   # ---- Tasks with a script of their own ------------------------------------
   doctor)   run doctor.sh "$@" ;;
-  secrets)  run init-secrets.sh "$@" ;;
+  secrets)
+    case "${1:-}" in
+      export|restore) run secrets-backup.sh "$@" ;;
+      *) run init-secrets.sh "$@" ;;
+    esac
+    ;;
   secret)   run set-secret.sh "$@" ;;
   env)      run env.sh "$@" ;;
   build)    run build-images.sh "$@" ;;

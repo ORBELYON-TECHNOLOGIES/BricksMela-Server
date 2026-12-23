@@ -137,7 +137,19 @@ services:
       POSTGRES_USER: bricksmela
       POSTGRES_PASSWORD_FILE: /run/secrets/db_password
     secrets: [db_password]
-    command: ["postgres", "-c", "shared_buffers=1GB", "-c", "effective_cache_size=3GB", "-c", "max_connections=200",
+    # Sized for this server (8 vCPU, 32 GB, NVMe), which the database shares
+    # with the API, the worker and the monitoring stack:
+    #   shared_buffers        a quarter of the 12 GB this container may use
+    #   effective_cache_size  shared_buffers plus the file cache inside the limit
+    #   work_mem              per sort or hash; about 25 pooled connections use it
+    #   random_page_cost      NVMe: a random read costs about what a sequential
+    #                         one does (the default of 4 is for spinning disks,
+    #                         and the virtual disk reports itself as one)
+    #   max_wal_size          fewer forced checkpoints during bulk loads
+    command: ["postgres", "-c", "shared_buffers=3GB", "-c", "effective_cache_size=9GB", "-c", "max_connections=200",
+      "-c", "work_mem=16MB", "-c", "maintenance_work_mem=512MB",
+      "-c", "random_page_cost=1.1", "-c", "effective_io_concurrency=200",
+      "-c", "max_wal_size=4GB", "-c", "min_wal_size=1GB",
       "-c", "jit=off", "-c", "log_min_duration_statement=250",
       # Slow and failed statements are logged without their parameter values:
       # those hold emails, phone hashes and tokens (SEC-08).
@@ -145,10 +157,15 @@ services:
       "-c", "wal_level=replica", "-c", "archive_mode=on", "-c", "archive_timeout=60",
       "-c", "archive_command=pgbackrest --stanza=bricksmela archive-push %p"]
     volumes: ["pgdata:/var/lib/postgresql"]
-    # shared_buffers (1 GB), the connections' own memory and the page cache
+    # shared_buffers (3 GB), the connections' own memory and the page cache
     # PostgreSQL relies on (effective_cache_size) all count towards this.
-    mem_limit: 8g
+    # Every limit in the two Compose files together stays under 28 GB of the
+    # server's 32 GB.
+    mem_limit: 12g
     cpus: 4.0
+    # Parallel queries share memory through /dev/shm, which Docker makes
+    # 64 MB by default: too small once work_mem is raised.
+    shm_size: 1g
     # Time for a clean shutdown checkpoint and the last WAL segment's archive.
     stop_grace_period: 120s
     networks: [private]

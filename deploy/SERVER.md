@@ -59,6 +59,7 @@ own explanation at the top; `deploy/bm` only names them.
 | `bm rollback` | Goes back to the version before | `deploy.sh` |
 | `bm logs`, `ps`, `restart`, `stop`, `up` | One service at a time | `bm` |
 | `bm secrets` | Creates the secrets the server makes for itself | `init-secrets.sh` |
+| `bm secrets export`, `restore <file>` | One encrypted file of the secrets, certificates and settings, to keep off the server; unpacks it on a new server | `secrets-backup.sh` |
 | `bm secret <name>` | Stores a provider key or certificate without showing it | `set-secret.sh` |
 | `bm env` | The settings that are not secret (`bricksmela.env`) | `env.sh` |
 | `bm migrate` | Applies the database migrations | `bm` |
@@ -146,7 +147,10 @@ anything. Each setting is explained in a comment beside it in the script.
 - The `secrets` folder is closed to everyone but `bricksmela`. The files
   inside are readable by all, because each container reads its secrets as its
   own user.
-- Keep an encrypted copy of the whole `secrets` folder off the server.
+- Keep an encrypted copy of the whole `secrets` folder off the server:
+  `bm secrets export` writes it (with the certificates and the settings
+  file) to the admin user's home folder, encrypted with a passphrase you
+  type. Copy it to your own computer and export again after any change.
   Without `field_key` and `index_key` the personal data in the database
   cannot be read again; without `pgbackrest.env` no backup can be restored.
 - In production the API and the worker refuse to start while a required
