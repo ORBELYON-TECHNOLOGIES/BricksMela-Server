@@ -138,7 +138,7 @@ if [[ -s "$RUN_DIR/code-cover.out" ]]; then
   coverage="$(checker none go tool cover -func=/run-dir/code-cover.out 2> /dev/null | awk '$1 == "total:" { sub("%", "", $3); print $3 }' || true)"
   if [[ -n "$coverage" ]]; then
     value "$part" code.coverage_pct "$coverage"
-    printf '    %-9s  Statements the tests run: %s%%\n' "" "$coverage"
+    printf "    %-9s  Statements run by each package's own tests: %s%%\n" "" "$coverage"
   fi
 fi
 

@@ -94,7 +94,27 @@ func WriteError(w http.ResponseWriter, r *http.Request, err error) {
 		body["fields"] = e.Fields
 	}
 	w.Header().Set("Cache-Control", "no-store")
+	if e.SwitchedOff {
+		markSwitchedOff(w)
+	}
 	WriteJSON(w, e.Status(), map[string]any{"error": body})
+}
+
+// markSwitchedOff tells the writer that counts requests that this answer is
+// a decision and not a fault (apperr.Error.SwitchedOff). Middleware may have
+// wrapped that writer, so each layer is asked in turn.
+func markSwitchedOff(w http.ResponseWriter) {
+	for w != nil {
+		if m, ok := w.(interface{ SwitchedOff() }); ok {
+			m.SwitchedOff()
+			return
+		}
+		u, ok := w.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			return
+		}
+		w = u.Unwrap()
+	}
 }
 
 // WriteJSON writes v as compact JSON.

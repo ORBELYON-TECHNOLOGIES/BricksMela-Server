@@ -51,6 +51,25 @@ func percentile(values []float64, p float64) float64 {
 	return s[min(max(rank, 0), len(s)-1)]
 }
 
+// instant is the time within which an answer feels immediate to a person, in
+// milliseconds (Google's RAIL model).
+const instant = 100.0
+
+// RestTail records how slow the slow requests are while the server is at
+// rest. They are judged in milliseconds, against the 100 ms a person takes
+// as instant and the second after which attention wanders (Google's RAIL
+// model), and not as a multiple of the typical request: a server whose
+// typical answer takes 12 ms is not to be marked down for being fast.
+func RestTail(r *Report, p50, p99 float64) {
+	if p50 <= 0 {
+		return
+	}
+	res := r.Grade(Smoothness, "rest.tail", "At rest, the slow requests (p99)", p99, instant, 1000, "ms")
+	if res.Status != Pass {
+		r.Note("at rest the slow requests (p99, %s) took %.1f times the typical one (p50, %s)", ms(p99), p99/p50, ms(p50))
+	}
+}
+
 // time requests one address n times, one after the other with a short
 // pause: the server is measured at rest, far under its rate limits. Given
 // several addresses of one kind, it takes them in turn.
@@ -170,6 +189,7 @@ func (l *Live) Speed(ctx context.Context) *Report {
 
 	var edge, server []float64
 	failed, limited := 0, 0
+	network := tcpSegments()
 	for _, t := range list {
 		count := n
 		if t.guarded {
@@ -182,14 +202,18 @@ func (l *Live) Speed(ctx context.Context) *Report {
 			if s.off > 0 && s.failed == 0 && s.limited == 0 {
 				why = "the feature is switched off in Settings"
 			}
-			r.Skipped(Speed, "edge."+t.id, t.name+", through Cloudflare (p95)", why)
+			r.Skipped(Speed, "edge."+t.id, t.name+", through Cloudflare (typical)", why)
 			continue
 		}
 		edge = append(edge, s.total...)
 		server = append(server, s.server...)
-		p95 := percentile(s.total, 95)
-		r.Set("speed.edge."+t.id+".p95_ms", p95)
-		r.Grade(Speed, "edge."+t.id, t.name+", through Cloudflare (p95)", p95, 150, 1000, "ms")
+		// One address is timed 15 to 60 times. That is enough for its
+		// typical time and too few for its slow tail: the 95th percentile
+		// of 15 values is the slowest of them, one moment of the network.
+		// The tail is judged below, on all addresses together.
+		typical := percentile(s.total, 50)
+		r.Set("speed.edge."+t.id+".p50_ms", typical)
+		r.Grade(Speed, "edge."+t.id, t.name+", through Cloudflare (typical)", typical, 100, 800, "ms")
 		if limit, ok := loadtest.Targets[t.kind]; ok && len(s.server) > 0 {
 			// The SRS target is for the API's own time; four times the
 			// target earns nothing.
@@ -222,9 +246,12 @@ func (l *Live) Speed(ctx context.Context) *Report {
 	}
 	r.Check(Speed, "edge.protocol", "The edge speaks HTTP/2 or newer", first.proto != "HTTP/1.1" && first.proto != "HTTP/1.0", first.proto, "HTTP/2")
 
-	if p50 > 0 {
-		r.Grade(Smoothness, "rest.tail", "At rest, the slow requests (p99) against the typical one (p50)", p99/p50, 3, 15, "times")
-	}
+	// A fast server is not to be marked down for its own speed: when even
+	// the slow requests are inside the 100 ms a person takes as instant
+	// (Google's RAIL model), how many times the typical one they are says
+	// nothing. Beyond that, the ratio is graded.
+	RestTail(r, p50, p99)
+	PathLoss(r, network, tcpSegments())
 	if apdex, ok := Apdex(edge, failed); ok {
 		r.Set("speed.apdex", apdex)
 		r.GradeHigh(Smoothness, "rest.apdex", fmt.Sprintf("Apdex with a threshold of %.0f ms", ApdexT), apdex, 0.94, 0.5, "")

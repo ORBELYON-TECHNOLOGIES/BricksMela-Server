@@ -28,7 +28,7 @@ const (
 
 func (s *Service) smsOn() error {
 	if !s.d.S().Bool(settings.FeatureSMSOtp) || s.d.SMS == nil {
-		return apperr.New(apperr.Unavailable)
+		return apperr.SwitchedOff("")
 	}
 	return nil
 }
@@ -52,7 +52,7 @@ func (s *Service) sendSMSCode(ctx context.Context, purpose, n string) error {
 	err = s.d.SMS.SendCode(sendCtx, "91"+n, code)
 	switch {
 	case errors.Is(err, messaging.ErrNotConfigured):
-		return apperr.New(apperr.Unavailable)
+		return apperr.SwitchedOff("")
 	case errors.Is(err, messaging.ErrInvalidRecipient):
 		return apperr.Field("number", "This number cannot receive SMS.")
 	case err != nil:

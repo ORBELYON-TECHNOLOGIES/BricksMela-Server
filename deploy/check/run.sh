@@ -11,8 +11,9 @@
 #                                           vulnerabilities, every unit and
 #                                           integration test
 #                              load         ramp to the breaking point, soak,
-#                                           k6, spike and recovery, failover
-#                                           and limiter, on a copy of the stack
+#                                           k6, a crowd of 10,000 users, spike
+#                                           and recovery, failover and limiter,
+#                                           on a copy of the stack
 #                              certificate  scores, verdict, comparison
 #                            The server is looked at before it is made to
 #                            work: health and speed are measured at rest, the

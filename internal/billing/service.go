@@ -548,7 +548,7 @@ func (s *Service) checkoutPromo(ctx context.Context, p auth.Principal, plan *Pla
 // channelAvailable refuses a channel the plan is not set up for yet.
 func channelAvailable(plan *Plan, in CheckoutRequest) error {
 	if in.Channel == "googlePlay" && plan.playProductID == "" {
-		return apperr.Msg(apperr.Unavailable, "Google Play is not available for this plan yet.")
+		return apperr.SwitchedOff("Google Play is not available for this plan yet.")
 	}
 	return nil
 }
@@ -577,17 +577,17 @@ func (s *Service) openGatewayOrder(ctx context.Context, userID string, o *Order,
 	}
 	gw, ok := s.d.Gateways.Active()
 	if !ok {
-		return apperr.Msg(apperr.Unavailable, "Online payment is not available right now. Please try again later.")
+		return apperr.SwitchedOff("Online payment is not available right now. Please try again later.")
 	}
 	name, caps := gw.Name(), gw.Capabilities()
 	switch {
 	case !slices.Contains(accepted, name):
 		// This app build cannot open the active gateway's payment screen.
-		return apperr.Msg(apperr.Unavailable, "Update the BricksMela app to pay online.")
+		return apperr.SwitchedOff("Update the BricksMela app to pay online.")
 	case o.AutoRenew && (!caps.Recurring || (caps.NeedsPlanRef && o.Plan.planRef(name) == "")):
-		return apperr.Msg(apperr.Unavailable, "Auto-renew is not available for this plan yet.")
+		return apperr.SwitchedOff("Auto-renew is not available for this plan yet.")
 	case !o.AutoRenew && !caps.OneTime:
-		return apperr.Msg(apperr.Unavailable, "Online payment is not available right now. Please try again later.")
+		return apperr.SwitchedOff("Online payment is not available right now. Please try again later.")
 	}
 	buyer, err := s.customer(ctx, userID)
 	if err != nil {
@@ -717,7 +717,7 @@ func (s *Service) insertOrder(ctx context.Context, o *Order, key string, hash []
 
 func providerError(err error) error {
 	if errors.Is(err, payments.ErrNotConfigured) {
-		return apperr.New(apperr.Unavailable)
+		return apperr.SwitchedOff("")
 	}
 	return apperr.Msg(apperr.Unavailable, "The payment service did not respond. Please try again.")
 }

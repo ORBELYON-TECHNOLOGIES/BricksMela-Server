@@ -18,6 +18,8 @@ groups:
         # minutes and only with at least 50 requests in them: with a handful
         # of requests one stray error is a large share and no sign of a fault
         # (ApiDown and the readiness alerts cover an API that does not answer).
+        # A 503 of a service that is not connected on this server, or is
+        # switched off, is counted under the status "off" and not here.
         expr: |
           sum(increase(bm_http_requests_total{status="5xx"}[30m]))
             / sum(increase(bm_http_requests_total[30m])) > 0.001

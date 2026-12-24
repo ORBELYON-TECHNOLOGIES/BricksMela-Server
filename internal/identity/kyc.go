@@ -36,7 +36,7 @@ type KYC struct {
 func (s *Service) kycOn() error {
 	// DigiLocker returns the user to the public API address, so it is needed.
 	if !s.d.S().Bool(settings.FeatureEKYC) || s.d.KYC == nil || s.d.Cfg.PublicBaseURL == "" {
-		return apperr.New(apperr.Unavailable)
+		return apperr.SwitchedOff("")
 	}
 	return nil
 }
@@ -62,7 +62,7 @@ func (s *Service) StartKYC(ctx context.Context, p auth.Principal) (*KYC, error) 
 	}
 	req, err := s.d.KYC.Start(ctx, s.d.Cfg.PublicBaseURL+"/v1/kyc/return")
 	if errors.Is(err, kyc.ErrNotConfigured) {
-		return nil, apperr.New(apperr.Unavailable)
+		return nil, apperr.SwitchedOff("")
 	}
 	if err != nil {
 		return nil, err

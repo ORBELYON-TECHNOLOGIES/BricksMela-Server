@@ -21,6 +21,10 @@
 #              the built-in generator: a second tool that shares no code
 #              with the first. Both must tell the same story; when they do
 #              not, the certificate says so and neither is taken for right
+#   crowd      10,000 users online at the same time, each on a connection of
+#              their own, asking, reading the answer for 3 to 7 seconds and
+#              asking again: errors, p95 against 50 ms, users left without
+#              any answer, restarts
 #   spike      from a quiet server straight to twice the rate the ramp held,
 #              with no ramp and no warm-up, and back: requests left without
 #              any answer, the speed of the answers given, restarts, and the
@@ -30,12 +34,13 @@
 #   limiter    one install asking 3,000 times in a row is slowed down, and
 #              the server does not fail while doing so
 #
-#   bm check load                     all six stages
+#   bm check load                     all seven stages
 #   bm check load ramp soak           only these stages
 #   bm check load --listings 500000   test listings in the bench (default 100,000)
 #   bm check load --soak-minutes 60   length of the soak (default 3; 15 with --full)
 #   bm check load --soak-rate 2000    its rate (default 500, and never above
 #                                     what the ramp of this run held)
+#   bm check load --users 20000       users of the crowd (default 10,000)
 #   bm check load --spike-rate 3000   rate of the spike (default twice what the
 #                                     ramp held, 200 at least, 5,000 at most;
 #                                     2,000 when the ramp is not among the stages)
@@ -56,12 +61,12 @@
 . "$(dirname "$(readlink -f "$0")")/lib.sh"
 as_root "$@"
 
-usage="usage: bm check load [ramp] [soak] [k6] [spike] [failover] [limiter] [--listings N] [--soak-minutes N] [--soak-rate N] [--spike-rate N]"
-stages=() listings='' soak_minutes='' soak_rate='' spike_rate=''
+usage="usage: bm check load [ramp] [soak] [k6] [crowd] [spike] [failover] [limiter] [--listings N] [--soak-minutes N] [--soak-rate N] [--users N] [--spike-rate N]"
+stages=() listings='' soak_minutes='' soak_rate='' spike_rate='' users=''
 number_between() { [[ "$1" =~ ^[0-9]+$ ]] && (($1 >= $2 && $1 <= $3)); }
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    ramp|soak|k6|spike|failover|limiter) stages+=("$1"); shift ;;
+    ramp|soak|k6|crowd|spike|failover|limiter) stages+=("$1"); shift ;;
     --listings)
       number_between "${2:-}" 1000 2000000 || die "--listings takes a number from 1000 to 2000000"
       listings="$2"; shift 2 ;;
@@ -71,24 +76,27 @@ while [[ $# -gt 0 ]]; do
     --soak-rate)
       number_between "${2:-}" 10 5000 || die "--soak-rate takes a number from 10 to 5000"
       soak_rate="$2"; shift 2 ;;
+    --users)
+      number_between "${2:-}" 100 20000 || die "--users takes a number from 100 to 20000"
+      users="$2"; shift 2 ;;
     --spike-rate)
       number_between "${2:-}" 100 5000 || die "--spike-rate takes a number from 100 to 5000"
       spike_rate="$2"; shift 2 ;;
     *) die "$usage" ;;
   esac
 done
-[[ ${#stages[@]} -gt 0 ]] || stages=(ramp soak k6 spike failover limiter)
+[[ ${#stages[@]} -gt 0 ]] || stages=(ramp soak k6 crowd spike failover limiter)
 wanted() { [[ " ${stages[*]} " == *" $1 "* ]]; }
 
 open_run
 part=load
 rm -f "$RUN_DIR/$part.tsv"
 case "$BM_CHECK_PROFILE" in
-  quick) step_seconds=10 default_listings=20000 default_minutes=1 spike_seconds=10 k6_seconds=15 ;;
-  full) step_seconds=30 default_listings=100000 default_minutes=15 spike_seconds=30 k6_seconds=60 ;;
-  *) step_seconds=20 default_listings=100000 default_minutes=3 spike_seconds=20 k6_seconds=30 ;;
+  quick) step_seconds=10 default_listings=20000 default_minutes=1 spike_seconds=10 k6_seconds=15 crowd_seconds=30 ;;
+  full) step_seconds=30 default_listings=100000 default_minutes=15 spike_seconds=30 k6_seconds=60 crowd_seconds=120 ;;
+  *) step_seconds=20 default_listings=100000 default_minutes=3 spike_seconds=20 k6_seconds=30 crowd_seconds=60 ;;
 esac
-: "${listings:=$default_listings}" "${soak_minutes:=$default_minutes}" "${soak_rate:=500}"
+: "${listings:=$default_listings}" "${soak_minutes:=$default_minutes}" "${soak_rate:=500}" "${users:=10000}"
 
 # A release during the run would be measured against a loaded server, and
 # the run against a server that is building: one at a time.
@@ -165,6 +173,9 @@ cleanup() {
   trap '' PIPE
   set +e
   step "Removing the bench" 2> /dev/null
+  # What the bench's services said goes with the run: a stage that shows
+  # errors is explained there, and the bench is gone after this.
+  [[ -z "$bench_dir" ]] || bench logs --no-color --timestamps --tail 400 api1 api2 nginx postgres redis > "$RUN_DIR/load-bench.log" 2>&1
   bench_down > "$RUN_DIR/load-down.log" 2>&1 \
     || warn "the bench was not removed cleanly: docker compose -p $BENCH_PROJECT down --volumes" 2> /dev/null
   [[ -z "$bench_dir" ]] || rm -rf "$bench_dir"
@@ -307,6 +318,11 @@ if wanted k6; then
       failed=1
     fi
   fi
+fi
+
+if wanted crowd; then
+  step "Crowd: $users users online at once for $crowd_seconds s"
+  stage crowd -users "$users" -seconds "$crowd_seconds"
 fi
 
 if wanted spike; then

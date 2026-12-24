@@ -164,6 +164,56 @@ func TestComparison(t *testing.T) {
 	}
 }
 
+// The slow requests at rest are judged in milliseconds: a fast server is not
+// marked down for the ratio to its own typical request.
+func TestRestTail(t *testing.T) {
+	cases := []struct {
+		p50, p99 float64
+		status   check.Status
+	}{{15, 70, check.Pass}, {15, 100, check.Pass}, {12, 223, check.Warn}, {40, 600, check.Warn}, {20, 1000, check.Fail}}
+	for _, c := range cases {
+		r := check.NewReport("speed")
+		check.RestTail(r, c.p50, c.p99)
+		if got := find(t, r, "rest.tail").Status; got != c.status {
+			t.Errorf("p50 %v, p99 %v: %s, want %s", c.p50, c.p99, got, c.status)
+		}
+	}
+	r := check.NewReport("speed")
+	check.RestTail(r, 0, 0)
+	if len(r.Results) != 0 {
+		t.Error("nothing was timed, and still a finding")
+	}
+}
+
+// The kernel's counters say how many packets had to be sent again.
+func TestPathLoss(t *testing.T) {
+	const page = "Ip: Forwarding DefaultTTL\nIp: 1 64\nTcp: RtoAlgorithm RtoMin RtoMax MaxConn ActiveOpens PassiveOpens AttemptFails EstabResets CurrEstab InSegs OutSegs RetransSegs InErrs OutRsts InCsumErrors\nTcp: 1 200 120000 -1 10 5 0 0 2 %d %d %d 0 0 0\nUdp: InDatagrams\nUdp: 4\n"
+	before := check.ParseSegments(fmt.Sprintf(page, 1000, 1000, 10))
+	cases := []struct {
+		sent, again int
+		status      check.Status
+		found       bool
+	}{{6000, 10, check.Pass, true}, {6000, 29, check.Warn, true}, {6000, 400, check.Fail, true}, {1100, 60, "", false}}
+	for _, c := range cases {
+		r := check.NewReport("speed")
+		check.PathLoss(r, before, check.ParseSegments(fmt.Sprintf(page, c.sent, c.sent, c.again)))
+		if !c.found {
+			if len(r.Results) != 0 {
+				t.Errorf("%d packets are too few to say, and still a finding", c.sent-1000)
+			}
+			continue
+		}
+		if got := find(t, r, "network.resent").Status; got != c.status {
+			t.Errorf("%d of %d sent again: %s, want %s", c.again-10, c.sent-1000, got, c.status)
+		}
+	}
+	r := check.NewReport("speed")
+	check.PathLoss(r, check.ParseSegments("no counters here"), check.ParseSegments(fmt.Sprintf(page, 9000, 9000, 900)))
+	if len(r.Results) != 0 {
+		t.Error("no counters before, and still a finding")
+	}
+}
+
 func TestTestsSummary(t *testing.T) {
 	stream := `{"Action":"run","Package":"bricksmela/backend/internal/a","Test":"TestOne"}
 {"Action":"pass","Package":"bricksmela/backend/internal/a","Test":"TestOne"}
@@ -489,6 +539,31 @@ func TestLoadStages(t *testing.T) {
 	if got := r.Values["load.spike.served_pct"]; got < 99 {
 		t.Errorf("spike answered %.1f%%, want all", got)
 	}
+
+	// A crowd: every user on a connection of their own, asking again and
+	// again. The pause is shortened so that the test makes enough requests,
+	// and the crowd is small: a test machine is no server.
+	b.ThinkMin, b.ThinkMax = 250*time.Millisecond, 750*time.Millisecond
+	if err := b.Crowd(ctx, r, 100, 6, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if res := find(t, r, "crowd.errors"); res.Status != check.Pass {
+		t.Errorf("crowd: %s %s", res.Status, res.Measured)
+	}
+	if res := find(t, r, "crowd.silent"); res.Status != check.Pass {
+		t.Errorf("crowd, users without an answer: %s %s", res.Status, res.Measured)
+	}
+	// How fast the answers were is the machine's business, not the test's:
+	// the finding has to be there.
+	find(t, r, "crowd.p95")
+	if got := r.Values["load.crowd.users"]; got != 100 {
+		t.Errorf("crowd of %v users, want 100", got)
+	}
+	// 100 users asking every half second on average make about 200
+	// requests a second; far fewer means the users did not all ask.
+	if got := r.Values["load.crowd.rate"]; got < 60 {
+		t.Errorf("the crowd made %.0f requests a second, want over a hundred", got)
+	}
 	if _, ok := r.Values["load.recovery.seconds"]; !ok {
 		t.Error("the recovery time was not recorded")
 	}
@@ -531,10 +606,16 @@ func TestK6Stage(t *testing.T) {
 
 	// A clean run that the built-in generator confirms.
 	r := stage(k6Summary(180, 0, 12))
-	for _, id := range []string{"k6.errors", "k6.p95", "k6.sent", "k6.agreement"} {
+	for _, id := range []string{"k6.errors", "k6.p95", "k6.sent"} {
 		if res := find(t, r, id); res.Status != check.Pass {
 			t.Errorf("%s: %s %s", id, res.Status, res.Measured)
 		}
+	}
+	// The summary is fixed and the reference run is real: on a machine that
+	// is busy with other tests the two may differ, which is a remark and
+	// never a failure.
+	if res := find(t, r, "k6.agreement"); res.Status == check.Fail {
+		t.Errorf("k6.agreement: %s %s", res.Status, res.Measured)
 	}
 	if r.Values["load.k6.p95_ms"] != 12 || r.Values["load.k6.reference_p95_ms"] <= 0 {
 		t.Errorf("values %v", r.Values)

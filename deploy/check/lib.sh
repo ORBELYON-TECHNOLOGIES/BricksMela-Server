@@ -190,7 +190,7 @@ require_service() {
 # How often the speed part times each address, by profile.
 samples() {
   case "$BM_CHECK_PROFILE" in
-    quick) echo 10 ;;
+    quick) echo 20 ;;
     full) echo 60 ;;
     *) echo 30 ;;
   esac

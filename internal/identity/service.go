@@ -764,7 +764,7 @@ func (s *Service) Google(ctx context.Context, idToken string, form *SignUp) (*Us
 		return nil, Tokens{}, err
 	}
 	if s.d.Google == nil {
-		return nil, Tokens{}, apperr.New(apperr.Unavailable)
+		return nil, Tokens{}, apperr.SwitchedOff("")
 	}
 	if err := s.d.LimitPeriod(ctx, "google", 20, time.Minute); err != nil {
 		return nil, Tokens{}, err

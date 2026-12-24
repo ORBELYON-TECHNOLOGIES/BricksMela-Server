@@ -90,6 +90,7 @@ type Stats struct {
 	Requests    int
 	Errors      int // 5xx and network failures
 	Refused     int // 503, counted in Errors too: the server said it is full
+	Unanswered  int // no answer at all, counted in Errors too: refused connection, reset, timeout
 	RateLimited int // 429: raise rate.scrapePer5Minutes on a test server
 	Latency     []time.Duration
 	ServerTime  []time.Duration
@@ -185,22 +186,7 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 			latency := time.Since(due)
 			mu.Lock()
 			defer mu.Unlock()
-			s := stats[kind]
-			s.Requests++
-			switch {
-			case status == http.StatusTooManyRequests:
-				s.RateLimited++
-			case status == 0 || status >= 500:
-				s.Errors++
-				if status == http.StatusServiceUnavailable {
-					s.Refused++
-				}
-			default:
-				s.Latency = append(s.Latency, latency)
-				if server > 0 {
-					s.ServerTime = append(s.ServerTime, server)
-				}
-			}
+			stats[kind].add(status, latency, server)
 		}()
 	}
 
@@ -225,6 +211,169 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 	}
 	r.judge()
 	return r, nil
+}
+
+// add counts one request: its status (0 when no answer came), the time it
+// took and the server's own time.
+func (s *Stats) add(status int, latency, server time.Duration) {
+	s.Requests++
+	switch {
+	case status == http.StatusTooManyRequests:
+		s.RateLimited++
+	case status == 0 || status >= 500:
+		s.Errors++
+		switch status {
+		case http.StatusServiceUnavailable:
+			s.Refused++
+		case 0:
+			s.Unanswered++
+		}
+	default:
+		s.Latency = append(s.Latency, latency)
+		if server > 0 {
+			s.ServerTime = append(s.ServerTime, server)
+		}
+	}
+}
+
+// Listing is one listing of the server, for a check that needs any.
+func (t *Places) Listing() string {
+	if t == nil || len(t.listings) == 0 {
+		return ""
+	}
+	return t.listings[0]
+}
+
+// CrowdConfig describes users who are online at the same time. Run sends
+// requests at a fixed rate whatever the server does. Here each user keeps a
+// connection of their own, asks, waits for the answer, looks at it for a few
+// seconds and asks again, as a person using the app does: the server holds
+// as many open connections as there are users.
+type CrowdConfig struct {
+	BaseURL string
+	Users   int
+	// Arrive is the time over which the users come online, one after the
+	// other. Nothing is measured before the last of them has.
+	Arrive time.Duration
+	// Duration is the measured time.
+	Duration time.Duration
+	// ThinkMin and ThinkMax bound the pause of a user between an answer
+	// and their next request.
+	ThinkMin, ThinkMax time.Duration
+	// Timeout is how long a user waits for one answer; 10 seconds when 0.
+	Timeout time.Duration
+	Seed    uint64
+	Places  *Places
+}
+
+// CrowdReport is what a crowd measured.
+type CrowdReport struct {
+	Kinds []*Stats
+	Users int
+	// Silent is the number of users who never got an answer to anything.
+	Silent  int
+	Elapsed time.Duration
+}
+
+// Crowd holds cfg.Users users online at the same time and measures the
+// answers they get.
+func Crowd(ctx context.Context, cfg CrowdConfig) (*CrowdReport, error) {
+	if cfg.Users <= 0 || cfg.Duration <= 0 {
+		return nil, errors.New("loadtest: users and duration must be positive")
+	}
+	if cfg.ThinkMin < 0 || cfg.ThinkMax < cfg.ThinkMin {
+		return nil, errors.New("loadtest: the pause between requests must be a range")
+	}
+	if cfg.Timeout <= 0 {
+		cfg.Timeout = 10 * time.Second
+	}
+	base := strings.TrimRight(cfg.BaseURL, "/")
+	places := cfg.Places
+	if places == nil {
+		var err error
+		if places, err = Discover(ctx, &http.Client{Timeout: cfg.Timeout}, base); err != nil {
+			return nil, err
+		}
+	}
+	stats := map[Kind]*Stats{}
+	for _, m := range mix {
+		stats[m.kind] = &Stats{Kind: m.kind}
+	}
+	var mu sync.Mutex
+	var silent atomic.Int64
+	var wg sync.WaitGroup
+	start := time.Now()
+	measureFrom := start.Add(cfg.Arrive)
+	end := measureFrom.Add(cfg.Duration)
+	for i := range cfg.Users {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			n := uint64(i) // #nosec G115 -- the number of a user, never negative
+			// #nosec G404 -- a seeded generator for the traffic mix, not for secrets
+			rng := rand.New(rand.NewPCG(cfg.Seed, n+1))
+			device := fmt.Sprintf("%032x", rng.Uint64()^n<<20)
+			network := fmt.Sprintf("10.%d.%d.%d", i>>16&255, i>>8&255, i&255)
+			// One connection per user, kept open between their requests.
+			transport := &http.Transport{MaxConnsPerHost: 1, MaxIdleConnsPerHost: 1, IdleConnTimeout: cfg.ThinkMax + time.Minute}
+			defer transport.CloseIdleConnections()
+			client := &http.Client{Timeout: cfg.Timeout, Transport: transport}
+			if !pause(ctx, time.Until(start.Add(cfg.Arrive*time.Duration(i)/time.Duration(cfg.Users)))) {
+				return
+			}
+			asked, answered := false, false
+			for time.Now().Before(end) {
+				kind := pick(rng)
+				sent := time.Now()
+				status, server := get(ctx, client, base+places.path(kind, rng), device, network)
+				latency := time.Since(sent)
+				if ctx.Err() != nil {
+					break
+				}
+				asked = true
+				answered = answered || status != 0
+				if !sent.Before(measureFrom) {
+					mu.Lock()
+					stats[kind].add(status, latency, server)
+					mu.Unlock()
+				}
+				think := cfg.ThinkMin
+				if spread := cfg.ThinkMax - cfg.ThinkMin; spread > 0 {
+					think += time.Duration(rng.Int64N(int64(spread)))
+				}
+				if !pause(ctx, think) {
+					break
+				}
+			}
+			if asked && !answered {
+				silent.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	r := &CrowdReport{Users: cfg.Users, Silent: int(silent.Load()), Elapsed: cfg.Duration}
+	for _, m := range mix {
+		r.Kinds = append(r.Kinds, stats[m.kind])
+	}
+	return r, nil
+}
+
+// pause waits for d and reports whether the wait ran to its end.
+func pause(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 func pick(rng *rand.Rand) Kind {

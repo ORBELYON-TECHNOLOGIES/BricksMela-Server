@@ -6,6 +6,7 @@
 #   server        memory, swap, disk, load, processor taken by other tenants
 #                 of the host, clock
 #   PostgreSQL    connections, cache, long transactions, WAL archiving
+#   Nginx         open files a worker may hold against its connections
 #   Redis         memory, refused connections, keys pushed out
 #   backups       both buckets reachable, age of the newest backup, timers
 #   monitoring    alerts that are firing, errors and uptime it recorded,
@@ -164,7 +165,8 @@ else
     record "$part" health postgres.indexes fail "no answer to the query" "an answer" "No index is broken"
   fi
   # WAL must leave for the backup bucket at least every minute (DR-01).
-  archive="$(sql "SELECT coalesce(round(extract(epoch FROM now() - last_archived_time)), -1) || ' ' || (last_failed_time IS NOT NULL AND (last_archived_time IS NULL OR last_failed_time > last_archived_time)) FROM pg_stat_archiver")"
+  # Written out as t or f: PostgreSQL spells a truth value "true" in text.
+  archive="$(sql "SELECT coalesce(round(extract(epoch FROM now() - last_archived_time)), -1) || ' ' || CASE WHEN last_failed_time IS NOT NULL AND (last_archived_time IS NULL OR last_failed_time > last_archived_time) THEN 't' ELSE 'f' END FROM pg_stat_archiver")"
   archive_age="${archive%% *}"
   if [[ ! "$archive" =~ ^-?[0-9]+\ [tf]$ ]]; then
     record "$part" health postgres.archive fail "no answer to the query" "an answer" "The write-ahead log reaches the backup bucket"
@@ -173,6 +175,20 @@ else
   else
     grade_low "$part" health postgres.archive "$archive_age" 180 900 "s ago" "The write-ahead log reaches the backup bucket"
   fi
+fi
+
+step "Nginx"
+# A request Nginx passes on takes two open files. A container starts with
+# room for 1,024, and nginx.conf raises that for the workers
+# (worker_rlimit_nofile): asked of a running worker, not read from the file.
+files="$(compose exec -T nginx sh -c 'for p in /proc/[0-9]*; do grep -qs "nginx: worker" "$p/cmdline" && awk "/Max open files/ { print \$4; exit }" "$p/limits" && break; done' 2> /dev/null | tr -d '\r' || true)"
+connections="$(sed -n 's/^events *{ *worker_connections *\([0-9][0-9]*\);.*/\1/p' "$DEPLOY_DIR/nginx.conf" | head -n 1)"
+if [[ ! "$files" =~ ^[0-9]+$ || ! "$connections" =~ ^[0-9]+$ ]]; then
+  record "$part" health nginx.files skip "the limit of a worker could not be read" "" "Nginx may open the files its connections need"
+elif ((files >= 2 * connections)); then
+  record "$part" health nginx.files pass "$files files for $connections connections a worker" "" "Nginx may open the files its connections need"
+else
+  record "$part" health nginx.files fail "$files files for $connections connections a worker" "at least $((2 * connections)): worker_rlimit_nofile in nginx.conf, then bm deploy" "Nginx may open the files its connections need"
 fi
 
 step "Redis"
@@ -278,7 +294,9 @@ else
     record "$part" stability errors skip "in service for less than an hour" "" "Requests answered with a server error in the last 24 hours"
   fi
 fi
-if grep -q 'alertname="Heartbeat"' "$SECRETS_DIR/alertmanager.yml" 2> /dev/null; then
+# The file routes the Heartbeat alert to its own receiver with or without an
+# outside check; only the address of one (a "- url:" line) says it is set up.
+if grep -Eq '^ *- url: ".+"$' "$SECRETS_DIR/alertmanager.yml" 2> /dev/null; then
   record "$part" health heartbeat pass "set up" "" "An outside check is told when this server stops"
 else
   record "$part" health heartbeat warn "not set up" "set up: bm alerts heartbeat" "An outside check is told when this server stops"

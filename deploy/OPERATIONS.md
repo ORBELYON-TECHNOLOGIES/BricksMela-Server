@@ -415,10 +415,10 @@ which keep the processor busy, come after them.
 | Part | What it checks | Where it runs |
 |---|---|---|
 | `code` | gofmt, go vet, staticcheck, gosec, govulncheck, every unit and integration test | Containers of its own, with a throwaway PostgreSQL |
-| `health` | Containers, restarts, memory kills, release in service, memory, disk, load, PostgreSQL, Redis, backups, alerts, recorded uptime and errors | Reads the live server |
+| `health` | Containers, restarts, memory kills, release in service, memory, disk, load, PostgreSQL, the open files Nginx may hold, Redis, backups, alerts, recorded uptime and errors | Reads the live server |
 | `features` | Each of the API's 158 routes answers as specified; public data; refusals; odd requests; both instances agree | Asks the live API, signed in as nobody |
 | `security` | TLS, headers, hidden paths, cross-site rules, forged tokens, hostile input, oversized requests | Asks the live API from outside |
-| `speed` | Median, p95 and p99 through Cloudflare and on each instance, the API's own time against the specification's targets, first request, smoothness | Asks the live API, one request at a time |
+| `speed` | The typical time of each address and the p95 and p99 of all of them together, through Cloudflare and on each instance; the API's own time against the specification's targets, first request, smoothness, packets the network made the server send twice | Asks the live API, one request at a time |
 | `load` | The stages below | A copy of the stack with test data (`docker-compose.bench.yml`), removed afterwards |
 
 The stages of the load part, in the order they run (`bm check load <stage>`
@@ -429,6 +429,7 @@ runs one of them):
 | `ramp` | Load, peak load and stress | The arrival rate rises in steps from 100 to 5,000 requests per second, with the mix of requests of real use, until the bench cannot hold a step | Errors and p95 at every step; the highest rate held (the capacity); the share of work on each instance |
 | `soak` | Endurance | A steady rate held for minutes (3, or 15 with `--full`) | Errors, answers that get slower, memory and goroutines that grow, restarts |
 | `k6` | Second opinion | The soak's rate once more, sent by k6 (`k6-mix.js`) instead of the built-in generator | k6's own errors and p95, and whether the two tools agree. When they do not, the certificate says so and neither is taken for right |
+| `crowd` | Concurrent users | 10,000 users online at the same time (`--users`), each on a connection of their own, asking, reading the answer for 3 to 7 seconds and asking again: about 2,000 requests per second from 10,000 open connections | Errors, p95 against 50 ms, users left without any answer, restarts |
 | `spike` | Spike and recovery | From a quiet server straight to twice the capacity, with no ramp and no warm-up, and back | Requests left without any answer (a refusal with 503 is an answer), the speed of the answers given, restarts, and the seconds until the server is as fast as before |
 | `failover` | Fault | One of the two API instances is killed under load and started again | Requests lost, and whether both instances take work afterwards |
 | `limiter` | Abuse | One install asks 3,000 times in a row | It is slowed down, and the server does not fail while doing so |
@@ -440,6 +441,29 @@ hide it. k6 (Grafana k6, AGPL-3.0, run unchanged from its own image, pinned
 by digest in `deploy/check/lib.sh`) shares no code with it. The first time
 the stage runs, the server fetches the k6 image; when it cannot, the stage
 is a remark on the certificate, not a silent gap.
+
+Reading the load figures:
+
+- An error is named for what it was: refused at once with 503 (the server
+  said it was full, which is the right answer of a full server), left
+  without an answer (a connection refused or reset, or no answer within 10
+  seconds), or another server error. What the bench's API, Nginx, PostgreSQL
+  and Redis logged during the run is kept in `load-bench.log` in the run's
+  folder.
+- The crowd is 10,000 people using the app at the same moment, not 10,000
+  requests in the same instant: each person asks, reads and asks again.
+  Visitors reach the live server through Cloudflare, which carries many of
+  them on few connections; the bench is asked directly, one connection a
+  user, which is the harder case.
+- When the speed part reports packets sent a second time, the slow requests
+  of that run are the network's: each such packet holds one request up by
+  about 200 ms, between this server and Cloudflare, whatever the API does.
+
+A route whose service is not connected on this server (WhatsApp or online
+payment while they are in `BM_PROVIDERS_LATER`) or is switched off in
+Settings answers 503 like any unavailable service. Monitoring counts those
+answers under the status `off`, not `5xx`: they are a decision and not a
+fault, raise no alert and take nothing from the error budget.
 
 What keeps the live services safe during a run:
 

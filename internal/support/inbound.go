@@ -213,7 +213,7 @@ func VerifyInbound(secret, timestamp, signature string, body []byte, now time.Ti
 
 func (s *Service) handleInboundEmail(w http.ResponseWriter, r *http.Request) error {
 	if s.d.Cfg.SupportEmailSecret == "" {
-		return apperr.New(apperr.Unavailable)
+		return apperr.SwitchedOff("")
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxInboundBytes))
 	if err != nil {

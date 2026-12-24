@@ -31,6 +31,9 @@ name: bricksmela-check
 x-bench: &bench
   cpu_shares: 256
   oom_score_adj: 800
+  # The crowd stage holds 10,000 connections open at the same time.
+  ulimits:
+    nofile: { soft: 65536, hard: 65536 }
   networks: [bench]
   logging: { driver: json-file, options: { max-size: "20m", max-file: "2" } }
   restart: "no"
@@ -111,7 +114,7 @@ services:
     image: nginx:1.30.7-alpine@sha256:caf4e1e032a20f9c3c5e28fc7f25ffd768ad8677b4975c54193075997b3a97e3
     security_opt: ["no-new-privileges:true"]
     volumes: ["./nginx.bench.conf:/etc/nginx/nginx.conf:ro"]
-    mem_limit: 256m
+    mem_limit: 512m
     memswap_limit: 256m
     cpus: 1.0
     depends_on: [api1, api2]

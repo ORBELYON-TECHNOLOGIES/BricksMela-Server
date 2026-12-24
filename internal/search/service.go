@@ -868,7 +868,7 @@ func (s *Service) handleChallenge(w http.ResponseWriter, r *http.Request) error 
 		return err
 	}
 	if s.d.Turnstile == nil {
-		return apperr.New(apperr.Unavailable)
+		return apperr.SwitchedOff("")
 	}
 	client := httpx.ClientOf(r.Context())
 	if err := s.d.Turnstile.Verify(r.Context(), in.Token, client.IP); err != nil {

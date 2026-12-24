@@ -181,6 +181,12 @@ func NewMetrics() *Metrics {
 	return &Metrics{series: map[seriesKey]*series{}, start: time.Now()}
 }
 
+// classOff is the status of an answer that says a service is not connected
+// on this server or is switched off. It is a 503 on the wire and a decision,
+// not a fault: counted here, it stays out of the server errors ("5xx") that
+// the alerts and the error budget are made of.
+const classOff = "off"
+
 func statusClass(code int) string {
 	switch {
 	case code >= 500:
@@ -208,10 +214,14 @@ func MethodLabel(method string) string {
 
 // Observe records one request.
 func (m *Metrics) Observe(method, route string, status int, d time.Duration) {
+	m.observe(method, route, statusClass(status), d)
+}
+
+func (m *Metrics) observe(method, route, class string, d time.Duration) {
 	if route == "" {
 		route = "unmatched"
 	}
-	k := seriesKey{MethodLabel(method), route, statusClass(status)}
+	k := seriesKey{MethodLabel(method), route, class}
 	m.mu.RLock()
 	s := m.series[k]
 	m.mu.RUnlock()
@@ -254,7 +264,7 @@ func (m *Metrics) Write(w io.Writer) {
 		}
 		return a.class < b.class
 	})
-	fmt.Fprintln(w, "# HELP bm_http_requests_total Requests by method, route and status class.")
+	fmt.Fprintln(w, "# HELP bm_http_requests_total Requests by method, route and status class; off is a 503 of a service that is not connected or is switched off.")
 	fmt.Fprintln(w, "# TYPE bm_http_requests_total counter")
 	for _, k := range keys {
 		m.mu.RLock()

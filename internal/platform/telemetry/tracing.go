@@ -81,7 +81,11 @@ func Middleware(m *Metrics) func(http.Handler) http.Handler {
 				route = rc.RoutePattern()
 			}
 			if m != nil {
-				m.Observe(r.Method, route, sw.status, time.Since(start))
+				class := statusClass(sw.status)
+				if sw.off {
+					class = classOff
+				}
+				m.observe(r.Method, route, class, time.Since(start))
 			}
 			if span := trace.SpanFromContext(r.Context()); span.IsRecording() && route != "" {
 				span.SetName(MethodLabel(r.Method) + " " + route)
@@ -100,7 +104,14 @@ func Middleware(m *Metrics) func(http.Handler) http.Handler {
 type statusWriter struct {
 	http.ResponseWriter
 	status int
+	// off is set when the answer is a decision and not a fault.
+	off bool
 }
+
+// SwitchedOff marks the answer as one of a service that is not connected on
+// this server or is switched off (apperr.Error.SwitchedOff): it is counted
+// under the status "off", not among the server errors.
+func (s *statusWriter) SwitchedOff() { s.off = true }
 
 func (s *statusWriter) WriteHeader(code int) {
 	s.status = code

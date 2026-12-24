@@ -117,6 +117,14 @@ type Error struct {
 	Message    string
 	Fields     map[string]string
 	RetryAfter time.Duration
+	// SwitchedOff marks an answer that is a decision and not a fault: the
+	// service behind the route is not connected on this server, or is
+	// switched off in Settings. The app gets the status and code of any
+	// service that is unavailable. Monitoring counts the answer apart from
+	// server errors, so that it raises no alert and takes nothing from the
+	// error budget: a visitor asking a route of a service that is set aside
+	// for later has not found a fault.
+	SwitchedOff bool
 }
 
 func (e *Error) Error() string { return string(e.Code) + ": " + e.Message }
@@ -134,6 +142,18 @@ func New(code Code) *Error { return &Error{Code: code, Message: messageOf[code]}
 
 // Msg makes an error with a specific, user-safe message.
 func Msg(code Code, message string) *Error { return &Error{Code: code, Message: message} }
+
+// SwitchedOff is the answer of a route whose service is not connected on
+// this server or is switched off: UNAVAILABLE, marked as a decision (see
+// Error.SwitchedOff). Without a message it carries the code's own.
+func SwitchedOff(message string) *Error {
+	e := New(Unavailable)
+	if message != "" {
+		e.Message = message
+	}
+	e.SwitchedOff = true
+	return e
+}
 
 // Fields makes a validation error naming each field and what is wrong with it.
 func Fields(fields map[string]string) *Error {

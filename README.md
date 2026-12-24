@@ -203,9 +203,9 @@ that, the commit that fixes something also raises it (1.0.1, then 1.0.2);
 - India Post PIN code import and curated localities.
 - The 100,000-password list file for `BM_PASSWORD_DENYLIST_FILE`.
 - Load test against the targets of section 22 on the real server:
-  `bm check load` (ramp, soak, k6, spike and recovery, failover and
-  limiter; it drives a copy of the stack on the server, never the live
-  services).
+  `bm check load` (ramp, soak, k6, a crowd of 10,000 users, spike and
+  recovery, failover and limiter; it drives a copy of the stack on the
+  server, never the live services).
 - Code-ready features stay switched off until their accounts exist:
   - SMS codes and SMS notifications: MSG91 auth key, plus DLT registration of
     the sender ID and templates;

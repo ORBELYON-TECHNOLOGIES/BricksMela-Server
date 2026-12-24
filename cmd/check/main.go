@@ -196,6 +196,7 @@ func load(ctx context.Context, args []string) (bool, error) {
 	rate := fs.Int("rate", 1000, "requests per second of the stage")
 	seconds := fs.Int("seconds", 180, "length of the stage")
 	listings := fs.Int("listings", 0, "listings in the bench, for the report")
+	users := fs.Int("users", 10000, "for the stage crowd: users online at the same time")
 	summary := fs.String("summary", "", "for the stage k6: the summary k6 wrote, a file in the folder of the run")
 	_ = fs.Parse(args[1:])
 	if *dir == "" || *base == "" {
@@ -217,6 +218,8 @@ func load(ctx context.Context, args []string) (bool, error) {
 		err = b.Soak(ctx, r, *rate, *seconds, os.Stdout)
 	case "spike":
 		err = b.Spike(ctx, r, *rate, *seconds, os.Stdout)
+	case "crowd":
+		err = b.Crowd(ctx, r, *users, *seconds, os.Stdout)
 	case "failover":
 		err = b.Failover(ctx, r, *rate, *seconds, os.Stdout)
 	case "k6":

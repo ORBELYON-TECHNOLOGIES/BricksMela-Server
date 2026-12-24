@@ -30,6 +30,9 @@ type Bench struct {
 	// StepSeconds is the measured length of each step of the ramp.
 	StepSeconds int
 	Client      *http.Client
+	// ThinkMin and ThinkMax bound the pause of a user of the crowd between
+	// an answer and their next request; 3 to 7 seconds when both are 0.
+	ThinkMin, ThinkMax time.Duration
 	// places are found once and used by every run of the stage.
 	places *loadtest.Places
 }
@@ -66,7 +69,8 @@ type run struct {
 	asked, sent, dropped    int
 	requests, errs, limited int
 	// refused are the errors that were a 503: the server said it was full.
-	refused             int
+	// unanswered are the errors where no answer came at all.
+	refused, unanswered int
 	p50, p95, p99, p999 float64
 	// missed are the SRS targets for the API's own time that were missed.
 	missed []string
@@ -81,6 +85,18 @@ func (x run) errorPct() float64 {
 	return 100 * float64(x.errs) / float64(x.requests)
 }
 
+// errorsSaid is the share of errors as a finding states it, with what the
+// errors were when there were any: a server that is full and says so at once
+// is in better order than one that lets requests go without an answer.
+func (x run) errorsSaid() string {
+	said := fmt.Sprintf("%.3f%% (%d of %d)", x.errorPct(), x.errs, x.requests)
+	if x.errs > 0 {
+		said += fmt.Sprintf(": %d refused at once with 503, %d left without an answer, %d other server errors",
+			x.refused, x.unanswered, x.errs-x.refused-x.unanswered)
+	}
+	return said
+}
+
 func (x run) keptPct() float64 {
 	if x.asked == 0 {
 		return 0
@@ -93,14 +109,27 @@ func (x run) passed() bool {
 	return x.limited == 0 && x.errorPct() < 100*loadtest.MaxErrorRate && x.keptPct() >= 99 && x.p95 <= onTimeMillis
 }
 
+// find looks up the bench's places and listings, once for the stage.
+func (b *Bench) find(ctx context.Context) error {
+	if b.places != nil {
+		return nil
+	}
+	client := b.Client
+	if client == nil {
+		client = &http.Client{Timeout: 10 * time.Second}
+	}
+	places, err := loadtest.Discover(ctx, client, b.Base)
+	if err != nil {
+		return err
+	}
+	b.places = places
+	return nil
+}
+
 // drive runs the realistic mix of requests at a fixed arrival rate.
 func (b *Bench) drive(ctx context.Context, rate int, length, warmup time.Duration, seed uint64) (run, error) {
-	if b.places == nil {
-		places, err := loadtest.Discover(ctx, b.Client, b.Base)
-		if err != nil {
-			return run{}, err
-		}
-		b.places = places
+	if err := b.find(ctx); err != nil {
+		return run{}, err
 	}
 	rep, err := loadtest.Run(ctx, loadtest.Config{BaseURL: b.Base, Rate: rate, Duration: length, Warmup: warmup,
 		Devices: 20000, SpreadNetworks: true, Client: b.Client, Seed: seed, Places: b.places})
@@ -113,6 +142,7 @@ func (b *Bench) drive(ctx context.Context, rate int, length, warmup time.Duratio
 		x.requests += k.Requests
 		x.errs += k.Errors
 		x.refused += k.Refused
+		x.unanswered += k.Unanswered
 		x.limited += k.RateLimited
 		for _, d := range k.Latency {
 			all = append(all, millis(d))
@@ -257,8 +287,7 @@ func (b *Bench) Ramp(ctx context.Context, r *Report, progress io.Writer) error {
 				fmt.Sprintf("%d requests were rate limited: the bench's limits were not raised", x.limited))
 			continue
 		}
-		r.Check(Capacity, "ramp."+name+".errors", title+": server errors", x.errorPct() < 100*loadtest.MaxErrorRate,
-			fmt.Sprintf("%.3f%% (%d of %d)", x.errorPct(), x.errs, x.requests), "under 0.1%")
+		r.Check(Capacity, "ramp."+name+".errors", title+": server errors", x.errorPct() < 100*loadtest.MaxErrorRate, x.errorsSaid(), "under 0.1%")
 		r.Grade(Capacity, "ramp."+name+".p95", title+": p95", x.p95, onTimeMillis, 2000, "ms")
 		r.Check(Capacity, "ramp."+name+".sent", title+": no request waited behind a full queue", x.keptPct() >= 99,
 			fmt.Sprintf("%.1f%% sent, %d dropped", x.keptPct(), x.dropped), "99% or more")
@@ -489,6 +518,93 @@ func (b *Bench) Spike(ctx context.Context, r *Report, rate, seconds int, progres
 	return nil
 }
 
+// crowdTargetMillis is the p95 a crowd's requests are to stay under.
+const crowdTargetMillis = 50.0
+
+// Crowd holds users online at the same time, each on a connection of their
+// own, asking, reading the answer for a few seconds and asking again. The
+// other stages send requests at a rate from a pool of connections; this one
+// shows what the server does with thousands of open connections and the
+// requests of as many people.
+func (b *Bench) Crowd(ctx context.Context, r *Report, users, seconds int, progress io.Writer) error {
+	if err := b.find(ctx); err != nil {
+		return err
+	}
+	low, high := b.ThinkMin, b.ThinkMax
+	if low == 0 && high == 0 {
+		low, high = 3*time.Second, 7*time.Second
+	}
+	// The users come online at 500 a second: the stage measures a crowd
+	// that is there, not its arrival.
+	arrive := max(time.Duration(users)*time.Second/500, 2*time.Second)
+	up := b.scrape(ctx)
+	rep, err := loadtest.Crowd(ctx, loadtest.CrowdConfig{BaseURL: b.Base, Users: users, Arrive: arrive,
+		Duration: time.Duration(seconds) * time.Second, ThinkMin: low, ThinkMax: high, Seed: 5000, Places: b.places})
+	if err != nil {
+		return err
+	}
+	down := b.scrape(ctx)
+	x := run{}
+	var all []float64
+	for _, k := range rep.Kinds {
+		x.requests += k.Requests
+		x.errs += k.Errors
+		x.refused += k.Refused
+		x.unanswered += k.Unanswered
+		x.limited += k.RateLimited
+		for _, d := range k.Latency {
+			all = append(all, millis(d))
+		}
+	}
+	x.p50, x.p95, x.p99 = percentile(all, 50), percentile(all, 95), percentile(all, 99)
+	perSecond := float64(x.requests) / float64(max(seconds, 1))
+	title := fmt.Sprintf("%d users online at once for %d s", users, seconds)
+	fmt.Fprintf(progress, "    %d users, each asking every %s to %s: %.0f requests/s  p50 %s  p95 %s  p99 %s  errors %.3f%%  users without any answer %d\n",
+		users, low, high, perSecond, ms(x.p50), ms(x.p95), ms(x.p99), x.errorPct(), rep.Silent)
+	r.Set("load.crowd.users", float64(users))
+	r.Set("load.crowd.rate", perSecond)
+	r.Set("load.crowd.p50_ms", x.p50)
+	r.Set("load.crowd.p95_ms", x.p95)
+	r.Set("load.crowd.p99_ms", x.p99)
+	r.Set("load.crowd.error_pct", x.errorPct())
+	if x.limited > 0 {
+		r.Skipped(Capacity, "crowd", title, fmt.Sprintf("%d requests were rate limited: the bench's limits were not raised", x.limited))
+		return nil
+	}
+	if x.requests == 0 {
+		r.Check(Capacity, "crowd.errors", title+": server errors", false, "no request was made", "under 0.1%")
+		return nil
+	}
+	r.Check(Capacity, "crowd.errors", title+": server errors", x.errorPct() < 100*loadtest.MaxErrorRate, x.errorsSaid(), "under 0.1%")
+	if len(all) == 0 {
+		r.Check(Capacity, "crowd.p95", title+": p95", false, "no request was answered", "an answer")
+	} else {
+		r.Grade(Capacity, "crowd.p95", title+": p95", x.p95, crowdTargetMillis, 500, "ms")
+	}
+	r.Check(Stability, "crowd.silent", title+": no user was left without any answer", rep.Silent == 0,
+		fmt.Sprintf("%d of %d users", rep.Silent, users), "none")
+	readable, restarted := len(up) > 0 && len(up) == len(down), 0
+	for i := range down {
+		if !readable {
+			break
+		}
+		readable = up[i].ok && down[i].ok
+		if down[i].uptime < up[i].uptime {
+			restarted++
+		}
+	}
+	switch gone := vanished(up, down); {
+	case gone > 0:
+		r.Check(Stability, "crowd.restarts", title+": no instance restarted", false,
+			fmt.Sprintf("%d instance(s) stopped answering under the crowd", gone), "none")
+	case readable:
+		r.Check(Stability, "crowd.restarts", title+": no instance restarted", restarted == 0, strconv.Itoa(restarted), "none")
+	default:
+		r.Skipped(Stability, "crowd.restarts", title+": no instance restarted", "the instances' metrics could not be read")
+	}
+	return nil
+}
+
 // Failover drives a steady load while the script that started it kills one
 // API instance and brings it back. What counts is how many requests the
 // visitors lost.
@@ -537,9 +653,15 @@ func (b *Bench) Limiter(ctx context.Context, r *Report, progress io.Writer) erro
 	if client == nil {
 		client = &http.Client{Timeout: 10 * time.Second}
 	}
-	listing, err := b.anyListing(ctx, client)
-	if err != nil {
+	// The listing comes from the search every other stage uses. The public
+	// sitemap is no source for it: the worker writes that, and the bench
+	// runs none.
+	if err := b.find(ctx); err != nil {
 		return err
+	}
+	listing := b.places.Listing()
+	if listing == "" {
+		return errors.New("check: the bench shows no listing; was it seeded?")
 	}
 	const total = 3000
 	var limited, failed, served atomic.Int64
@@ -586,14 +708,4 @@ func (b *Bench) Limiter(ctx context.Context, r *Report, progress io.Writer) erro
 	r.Check(Security, "limiter.errors", "The server does not fail while it slows a client down", failed.Load() == 0,
 		fmt.Sprintf("%d failed", failed.Load()), "none")
 	return nil
-}
-
-// anyListing finds one listing of the bench through a search.
-func (b *Bench) anyListing(ctx context.Context, client *http.Client) (string, error) {
-	l := &Live{Public: strings.TrimSuffix(b.Base, "/v1"), Client: client}
-	f := l.discover(ctx, l.device("limiter-discover"))
-	if f.listing == "" {
-		return "", errors.New("check: the bench shows no listing; was it seeded?")
-	}
-	return f.listing, nil
 }

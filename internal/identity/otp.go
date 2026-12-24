@@ -120,7 +120,7 @@ func (s *Service) sendEmailCode(ctx context.Context, purpose, email, name string
 	defer cancel()
 	err = s.d.Mail.Send(sendCtx, messaging.Email{To: email, ToName: name, Subject: subject, Text: text, HTML: htmlEmail(text)})
 	if errors.Is(err, messaging.ErrNotConfigured) {
-		return apperr.New(apperr.Unavailable)
+		return apperr.SwitchedOff("")
 	}
 	if errors.Is(err, messaging.ErrInvalidRecipient) {
 		return apperr.Field("email", "We could not send a code to this email.")
@@ -140,7 +140,7 @@ func (s *Service) sendAlreadyRegistered(ctx context.Context, email string) error
 	defer cancel()
 	err := s.d.Mail.Send(sendCtx, messaging.Email{To: email, ToName: name, Subject: "You already have a BricksMela account", Text: text, HTML: htmlEmail(text)})
 	if errors.Is(err, messaging.ErrNotConfigured) {
-		return apperr.New(apperr.Unavailable)
+		return apperr.SwitchedOff("")
 	}
 	if errors.Is(err, messaging.ErrInvalidRecipient) {
 		return apperr.Field("email", "We could not send a code to this email.")

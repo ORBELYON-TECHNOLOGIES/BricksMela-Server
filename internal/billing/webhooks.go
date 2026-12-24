@@ -246,7 +246,7 @@ type playNotification struct {
 // re-verified with the Play Developer API, never trusted from the message.
 func (s *Service) PlayWebhook(ctx context.Context, bearer string, body []byte, verifier *jwt.Verifier) error {
 	if s.d.Cfg.PlayRTDNAudience == "" || verifier == nil {
-		return apperr.New(apperr.Unavailable)
+		return apperr.SwitchedOff("")
 	}
 	outcome, err := s.playWebhook(ctx, bearer, body, verifier)
 	s.Counts.Webhooks.Inc("googlePlay", outcome)
