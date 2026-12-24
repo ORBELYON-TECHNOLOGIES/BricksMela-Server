@@ -570,6 +570,29 @@ func TestLoadStages(t *testing.T) {
 	}
 }
 
+func TestProcessor(t *testing.T) {
+	before := check.ParseProcessor("cpu  1000 0 500 8000 500 0 0 0 0 0\ncpu0 1 2 3 4 5 6 7 8 9 10\n")
+	after := check.ParseProcessor("cpu  1600 0 700 8100 500 0 80 20 0 0\n")
+	// 1,000 ticks passed and 100 of them were idle.
+	if busy, ok := check.Busy(before, after); !ok || busy < 89.9 || busy > 90.1 {
+		t.Errorf("busy %v %v, want 90", busy, ok)
+	}
+	for _, text := range []string{"", "cpu 1 2 3", "intr 1 2 3 4 5 6 7 8 9", "cpu a b c d e f g h i"} {
+		if _, ok := check.Busy(check.ParseProcessor(text), after); ok {
+			t.Errorf("%q was read as a processor line", text)
+		}
+	}
+	if _, ok := check.Busy(after, after); ok {
+		t.Error("two readings at the same moment gave a share")
+	}
+	if said := check.Limit(5000, 97); !strings.Contains(said, "97% busy") || !strings.Contains(said, "ceiling of the machine") {
+		t.Error(said)
+	}
+	if said := check.Limit(5000, 60); !strings.Contains(said, "processor to spare") {
+		t.Error(said)
+	}
+}
+
 // Every Compose file gives a container the same limit for memory and for
 // memory and swap together, on the next line: Docker refuses a container
 // whose second limit is the smaller, and says so only when it creates it.

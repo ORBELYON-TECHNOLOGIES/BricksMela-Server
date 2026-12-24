@@ -426,7 +426,7 @@ runs one of them):
 
 | Stage | Kind of test | What it does | What it grades |
 |---|---|---|---|
-| `ramp` | Load, peak load and stress | The arrival rate rises in steps from 100 to 5,000 requests per second, with the mix of requests of real use, until the bench cannot hold a step | Errors and p95 at every step; the highest rate held (the capacity); the share of work on each instance |
+| `ramp` | Load, peak load and stress | The arrival rate rises in steps from 100 to 5,000 requests per second, with the mix of requests of real use, until the bench cannot hold a step | Errors and p95 at every step; the highest rate held (the capacity); the share of work on each instance. It also shows how busy the whole server's processors were at each step and which service stood at its own processor limit |
 | `soak` | Endurance | A steady rate held for minutes (3, or 15 with `--full`) | Errors, answers that get slower, memory and goroutines that grow, restarts |
 | `k6` | Second opinion | The soak's rate once more, sent by k6 (`k6-mix.js`) instead of the built-in generator | k6's own errors and p95, and whether the two tools agree. When they do not, the certificate says so and neither is taken for right |
 | `crowd` | Concurrent users | 10,000 users online at the same time (`--users`), each on a connection of their own, asking, reading the answer for 3 to 7 seconds and asking again: about 2,000 requests per second from 10,000 open connections | Errors, p95 against 50 ms, users left without any answer, restarts |
@@ -450,6 +450,19 @@ Reading the load figures:
   seconds), or another server error. What the bench's API, Nginx, PostgreSQL
   and Redis logged during the run is kept in `load-bench.log` in the run's
   folder.
+- The specification asks for 2,000 requests per second held and 5,000 as a
+  peak (PERF-03), so a 5,000 step that is not held is a failed check. The
+  line of that step says how busy the server's processors were, the load
+  generator and the live services included, and the line under the ramp
+  says which service stood still at its own limit (`cpus` in the Compose
+  file). Near 100% busy, the machine is the limit, and the generator on it
+  takes its part: the figure is a lower bound, and only a generator on a
+  second machine measures the rest. With processor to spare, the service
+  named is the limit.
+- The searches of the load ask for rents the app can send: the filter's
+  slider moves in steps of 1,000 rupees, so searches for the same place meet
+  in the same amounts and the 10 minute cache of search results takes part
+  as it does in use.
 - The crowd is 10,000 people using the app at the same moment, not 10,000
   requests in the same instant: each person asks, reads and asks again.
   Visitors reach the live server through Cloudflare, which carries many of

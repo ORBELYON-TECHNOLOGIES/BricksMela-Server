@@ -39,7 +39,7 @@ type Bench struct {
 
 // Steps of the ramp, in requests per second. The SRS asks for 2,000 held
 // and 5,000 as a peak (PERF-03); 500 is the load of the Amazon reference.
-var Steps = []int{100, 250, 500, 1000, 2000, 3000, 5000}
+var Steps = []int{100, 250, 500, 1000, 2000, 3000, 4000, 5000}
 
 const (
 	normalRate = 500
@@ -48,6 +48,16 @@ const (
 	// A step is answered on time when its p95 is at most this.
 	onTimeMillis = 300.0
 )
+
+// Limit says where the limit was at the first step the bench did not hold,
+// from how busy the whole server's processors were during it.
+func Limit(rate int, busy float64) string {
+	said := fmt.Sprintf("at %d requests per second the server's processors were %.0f%% busy, the load generator and the live services included: ", rate, busy)
+	if busy >= 90 {
+		return said + "the server had no processor left to give, so this is the ceiling of the machine with the generator on it"
+	}
+	return said + "the server had processor to spare, so the limit was a service's own share of it (the processor limits listed with the ramp) or a queue"
+}
 
 // stepName is the name a step's measurements are stored under.
 func stepName(rate int) string {
@@ -251,6 +261,7 @@ func (b *Bench) Ramp(ctx context.Context, r *Report, progress io.Writer) error {
 	length := time.Duration(max(b.StepSeconds, 5)) * time.Second
 	capacity := 0
 	stopped := 0
+	explained := false
 	// Each step draws its requests from a sequence of its own.
 	seed := uint64(100)
 	for i, rate := range Steps {
@@ -269,13 +280,20 @@ func (b *Bench) Ramp(ctx context.Context, r *Report, progress io.Writer) error {
 			warmup = 10 * time.Second
 		}
 		before := b.scrape(ctx)
+		idle := processor()
 		x, err := b.drive(ctx, rate, length, warmup, seed)
 		if err != nil {
 			return err
 		}
+		busy, measured := Busy(idle, processor())
 		after := b.scrape(ctx)
-		fmt.Fprintf(progress, "    %5d requests/s  p50 %s  p95 %s  p99 %s  errors %.3f%%  sent %.1f%%\n",
+		line := fmt.Sprintf("    %5d requests/s  p50 %s  p95 %s  p99 %s  errors %.3f%%  sent %.1f%%",
 			rate, ms(x.p50), ms(x.p95), ms(x.p99), x.errorPct(), x.keptPct())
+		if measured {
+			line += fmt.Sprintf("  server's processors %.0f%% busy", busy)
+			r.Set("load."+name+".cpu_pct", busy)
+		}
+		fmt.Fprintln(progress, line)
 		r.Set("load."+name+".rate", float64(rate))
 		r.Set("load."+name+".p50_ms", x.p50)
 		r.Set("load."+name+".p95_ms", x.p95)
@@ -293,6 +311,10 @@ func (b *Bench) Ramp(ctx context.Context, r *Report, progress io.Writer) error {
 			fmt.Sprintf("%.1f%% sent, %d dropped", x.keptPct(), x.dropped), "99% or more")
 		if x.passed() {
 			capacity = rate
+		} else if measured && !explained {
+			// The first step that is not held says where the limit is.
+			explained = true
+			r.Note("%s", Limit(rate, busy))
 		}
 		if x.errorPct() > 5 || x.keptPct() < 90 {
 			stopped = rate

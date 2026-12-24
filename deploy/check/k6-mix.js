@@ -144,7 +144,9 @@ export function setup() {
 }
 
 function path(t, k) {
-  const rent = 800000 + Math.floor(Math.random() * 4000000);
+  // The rent limit as the app sends it: whole thousands of rupees, from
+  // 8,000 to 48,000 (the same as internal/loadtest).
+  const rent = (8 + Math.floor(Math.random() * 41)) * 100000;
   const place = encodeURIComponent(any(t.localities));
   switch (k) {
     case 'searchLocality':

@@ -9,7 +9,7 @@
 # however the run ends.
 #
 #   ramp       the arrival rate rises in steps: 100, 250, 500, 1,000, 2,000,
-#              3,000 and 5,000 requests per second, each with the mix of
+#              3,000, 4,000 and 5,000 requests per second, each with the mix of
 #              requests of real use (suggestions, counts, searches, pages,
 #              details). A step passes when under 0.1% of the answers are
 #              server errors, p95 is at most 300 ms and no request waited
@@ -278,9 +278,39 @@ inspect_bench() {
   done
 }
 
+# held_back prints, for each service of the bench, the microseconds its
+# processes have stood still because the service had used up its processor
+# limit (cpus in the Compose file), as the kernel counts them for the
+# container. A system that keeps those counts elsewhere prints nothing.
+held_back() {
+  local service id file
+  for service in api1 api2 postgres redis nginx; do
+    id="$(bench ps --all --quiet "$service" 2> /dev/null | head -n 1 || true)"
+    [[ -n "$id" ]] || continue
+    for file in "/sys/fs/cgroup/system.slice/docker-$id.scope/cpu.stat" "/sys/fs/cgroup/docker/$id/cpu.stat"; do
+      [[ -r "$file" ]] || continue
+      printf '%s %s\n' "$service" "$(awk '$1 == "throttled_usec" { print $2 }' "$file")"
+      break
+    done
+  done
+}
+
 if wanted ramp; then
   step "Ramp: 100 to 5,000 requests per second, $step_seconds s each"
+  held_before="$(held_back)"
   stage ramp -step-seconds "$step_seconds" -listings "$listings"
+  # Which service stood at its processor limit, and for how long: with the
+  # share of the whole server's processors in use at each step, this says
+  # where the limit of the last step was.
+  held="$(printf '%s\n---\n%s\n' "$held_before" "$(held_back)" | awk '
+    $1 == "---" { after = 1; next }
+    NF < 2 { next }
+    !after { was[$1] = $2; next }
+    ($1 in was) { printf "%s%s %.1f s", sep, $1, ($2 - was[$1]) / 1000000; sep = ", " }')"
+  if [[ -n "$held" ]]; then
+    printf '    %-9s  Stood still at its processor limit during the ramp: %s\n' "" "$held"
+    note "$part" "during the ramp each service stood still at its processor limit (cpus in docker-compose.bench.yml, the same as the live services) for: $held"
+  fi
   # The last step may have overloaded the bench: its queues empty first.
   sleep 15
 fi

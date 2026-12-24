@@ -394,7 +394,11 @@ func pick(rng *rand.Rand) Kind {
 var sorts = []string{"newest", "rentLowToHigh", "rentHighToLow", "nearest", "ratingHighToLow"}
 
 func (t *Places) path(k Kind, rng *rand.Rand) string {
-	rent := strconv.Itoa(800_000 + rng.IntN(4_000_000))
+	// The rent limit as the app sends it: the filter's slider moves in
+	// steps of 1,000 rupees, here from 8,000 to 48,000. An amount to the
+	// paise would make every search a new one, which no app sends and no
+	// cache can answer.
+	rent := strconv.Itoa((8 + rng.IntN(41)) * 100_000)
 	loc := func() string { return t.localities[rng.IntN(len(t.localities))] }
 	switch k {
 	case SearchLocality:
