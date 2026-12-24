@@ -26,6 +26,18 @@ Every day
   bm doctor                 what is ready and what is missing (changes nothing)
   bm verify                 security report of the server (changes nothing)
 
+After every release
+  bm check                  tests the code and the server and ends in a
+                            certificate with scores: health, features, speed,
+                            security, code and load, about 30 minutes. The
+                            load runs on a copy, never on the live services
+  bm check --quick          the same without the load part, about 8 minutes
+  bm check --full           the longest and strictest run, about 50 minutes
+  bm check <part>           one part: health, features, speed, security,
+                            code or load ("bm check help" has the options)
+  bm check history          earlier runs and their scores
+  bm check certificate      the certificate of the latest run again
+
 First setup, in this order
   bm install                makes "bm" available from any folder
   bm release                stops at the pre-flight check and lists what only
@@ -101,6 +113,7 @@ case "$task" in
 
   # Tasks with a script of their own
   doctor)   run doctor.sh "$@" ;;
+  check)    exec bash "$DEPLOY_DIR/check/run.sh" "$@" ;;
   secrets)
     case "${1:-}" in
       export|restore) run secrets-backup.sh "$@" ;;

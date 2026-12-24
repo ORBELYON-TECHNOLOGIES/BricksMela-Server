@@ -10,6 +10,8 @@ It serves the two Flutter apps exactly as their API contracts expect
 | API | `cmd/api` | `/v1` for the apps and website, `/admin/v1` for staff |
 | Worker | `cmd/worker` | Background jobs on River: push, email, photo checks, auto-live, plan expiry and renewals, availability checks, saved-search alerts, exports, retention |
 | Migrate | `cmd/migrate` | Schema migrations, creating the two Super Admins, importing the India Post PIN code directory |
+| Check | `cmd/check` | The questions and the grading behind `bm check`: every route, security probes, timings, the load stages and the certificate (deploy/OPERATIONS.md, section 10) |
+| Load test | `cmd/loadtest` | Drives a test server by its address with the mix of requests of real use |
 
 ## Layout
 
@@ -32,8 +34,11 @@ internal/
   support/    FAQ, legal documents, tickets, Download my data
   admin/      staff sign-in with TOTP, permissions, audit, every staff screen
   app/        wiring, router, worker schedule, operator tasks, end-to-end tests
+  loadtest/   the request mix and arrival-rate generator of the load tests, test data
+  check/      "bm check": route list, live checks, load stages, scores, certificate
 migrations/   reviewed, reversible SQL (goose)
-deploy/       Docker Compose, Nginx, environment template
+deploy/       Docker Compose, Nginx, environment template, the bm command (ops/)
+              and the check after every release (check/)
 ```
 
 ## Configuration
@@ -197,7 +202,10 @@ that, the commit that fixes something also raises it (1.0.1, then 1.0.2);
   before anything else.
 - India Post PIN code import and curated localities.
 - The 100,000-password list file for `BM_PASSWORD_DENYLIST_FILE`.
-- Load test with k6 against the targets of section 22 on the real server.
+- Load test against the targets of section 22 on the real server:
+  `bm check load` (ramp, soak, k6, spike and recovery, failover and
+  limiter; it drives a copy of the stack on the server, never the live
+  services).
 - Code-ready features stay switched off until their accounts exist:
   - SMS codes and SMS notifications: MSG91 auth key, plus DLT registration of
     the sender ID and templates;

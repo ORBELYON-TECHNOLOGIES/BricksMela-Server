@@ -80,6 +80,7 @@ own explanation at the top; `deploy/bm` only names them.
 | `bm admin create`, `bm pincodes` | A Super Admin account; the PIN code directory | `bm` |
 | `bm mail test <address>` | Sends one test email with the stored token and sender | `bm` |
 | `bm verify` | Security report: SSH rules, firewall, fail2ban, updates, open ports | `bm-verify.sh` |
+| `bm check` | Tests the code and the server after a release and ends in a certificate with scores; `bm check <part>` runs one part (OPERATIONS.md, section 10) | `check/run.sh` and one script per part in `check/` |
 
 Three things every task follows:
 
@@ -125,6 +126,8 @@ anything. Each setting is explained in a comment beside it in the script.
   deploy/
     bm                           the one command
     ops/                         one script per task, and lib.sh they share
+    check/                       "bm check": the master (run.sh), one script
+                                 per part, the check image and the load bench
     docker-compose.yml           the services, their limits and their secrets
     docker-compose.observability.yml   metrics, logs, traces, alerts
     nginx.conf                   TLS and load balancing in front of the API
@@ -142,6 +145,8 @@ anything. Each setting is explained in a comment beside it in the script.
   releases.log                   one line per deploy: time, version, commit, result
   cloudflare-ips-v4.txt          Cloudflare's addresses, for the firewall
   metrics/backup.prom            how the last backups ended, for the alerts
+  check/<run>/                   the findings and the certificate of each
+                                 "bm check" run; the last 30 are kept
 /etc/systemd/system/bricksmela-* the backup timers and the firewall units
                                  ("bm backup schedule", "bm firewall apply")
 ```

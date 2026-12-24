@@ -43,6 +43,10 @@ type Config struct {
 	SpreadNetworks bool
 	Client         *http.Client
 	Seed           uint64
+	// Places are the places and listings to ask for. Left empty, Run finds
+	// them itself; a caller that makes several runs finds them once with
+	// Discover and passes them to each.
+	Places *Places
 }
 
 // Kind is one type of request in the mix.
@@ -85,6 +89,7 @@ type Stats struct {
 	Kind        Kind
 	Requests    int
 	Errors      int // 5xx and network failures
+	Refused     int // 503, counted in Errors too: the server said it is full
 	RateLimited int // 429: raise rate.scrapePer5Minutes on a test server
 	Latency     []time.Duration
 	ServerTime  []time.Duration
@@ -100,8 +105,8 @@ type Report struct {
 	Failures []string
 }
 
-// target is the data a run needs: real places and listings of the server.
-type target struct {
+// Places is the data a run needs: real places and listings of the server.
+type Places struct {
 	localities []string
 	cities     []string
 	states     []string
@@ -126,9 +131,12 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 			MaxIdleConns: cfg.MaxInFlight, MaxIdleConnsPerHost: cfg.MaxInFlight, IdleConnTimeout: 90 * time.Second}}
 	}
 	base := strings.TrimRight(cfg.BaseURL, "/")
-	t, err := discover(ctx, cfg.Client, base)
-	if err != nil {
-		return nil, err
+	t := cfg.Places
+	if t == nil {
+		var err error
+		if t, err = Discover(ctx, cfg.Client, base); err != nil {
+			return nil, err
+		}
 	}
 	// #nosec G404 -- a seeded generator for the traffic mix, not for secrets
 	rng := rand.New(rand.NewPCG(cfg.Seed, cfg.Seed^0x9e3779b97f4a7c15))
@@ -184,6 +192,9 @@ func Run(ctx context.Context, cfg Config) (*Report, error) {
 				s.RateLimited++
 			case status == 0 || status >= 500:
 				s.Errors++
+				if status == http.StatusServiceUnavailable {
+					s.Refused++
+				}
 			default:
 				s.Latency = append(s.Latency, latency)
 				if server > 0 {
@@ -233,7 +244,7 @@ func pick(rng *rand.Rand) Kind {
 
 var sorts = []string{"newest", "rentLowToHigh", "rentHighToLow", "nearest", "ratingHighToLow"}
 
-func (t *target) path(k Kind, rng *rand.Rand) string {
+func (t *Places) path(k Kind, rng *rand.Rand) string {
 	rent := strconv.Itoa(800_000 + rng.IntN(4_000_000))
 	loc := func() string { return t.localities[rng.IntN(len(t.localities))] }
 	switch k {
@@ -257,10 +268,7 @@ func (t *target) path(k Kind, rng *rand.Rand) string {
 		}
 		return "/listings/search?placeId=" + url.QueryEscape(loc())
 	case Details:
-		if len(t.listings) > 0 {
-			return "/listings/" + t.listings[rng.IntN(len(t.listings))]
-		}
-		return "/config"
+		return "/listings/" + t.listings[rng.IntN(len(t.listings))]
 	case Suggest:
 		w := t.words[rng.IntN(len(t.words))]
 		return "/locations/suggest?q=" + url.QueryEscape(w[:min(len(w), 2+rng.IntN(5))])
@@ -268,7 +276,7 @@ func (t *target) path(k Kind, rng *rand.Rand) string {
 		return "/listings/search/count?placeId=" + url.QueryEscape(loc()) + "&bhk=bhk2&rentMaxPaise=" + rent
 	case Helpers:
 		if len(t.cities) > 0 {
-			return "/search/helpers?cityId=" + strings.TrimPrefix(t.cities[rng.IntN(len(t.cities))], "city:")
+			return "/search/helpers?city=" + strings.TrimPrefix(t.cities[rng.IntN(len(t.cities))], "city:")
 		}
 		return "/search/helpers"
 	default:
@@ -276,36 +284,75 @@ func (t *target) path(k Kind, rng *rand.Rand) string {
 	}
 }
 
-// discover finds places through suggestions and listings through searches.
-func discover(ctx context.Context, c *http.Client, base string) (*target, error) {
-	t := &target{}
+// Limits of Discover: enough places to spread the load over the data, few
+// enough requests to stay far below the limits a server sets for one client.
+const (
+	maxCityLookups   = 20
+	maxFirstSearches = 20
+	maxMoreSearches  = 20
+	maxLocalities    = 400
+)
+
+// Discover finds places and listings the way an app does: places through
+// the suggestions, each place's city by its name, and listings, further
+// pages and neighbouring localities through searches. It fails when the
+// server shows no locality or no listing: a run without them would not be
+// the mix of real use.
+func Discover(ctx context.Context, c *http.Client, base string) (*Places, error) {
+	if c == nil {
+		c = &http.Client{Timeout: 10 * time.Second}
+	}
+	base = strings.TrimRight(base, "/")
+	t := &Places{}
+	type place struct {
+		ID, Name, Kind, City, State string
+	}
 	seen := map[string]bool{}
 	inStates := map[string]bool{}
-	for _, q := range []string{"sa", "ko", "ma", "ra", "ba", "na", "ga", "pa", "de", "mu", "ch", "be", "hy", "pu", "ah", "ja", "lu", "ka"} {
-		var res struct {
-			Items []struct {
-				ID, Name, Kind, State string
-			} `json:"items"`
+	var cityNames []string
+	knownCity := map[string]bool{}
+	add := func(p place) {
+		if p.ID == "" || seen[p.ID] {
+			return
 		}
-		if err := getJSON(ctx, c, base+"/locations/suggest?q="+q, &res); err != nil {
-			return nil, fmt.Errorf("loadtest: place suggestions: %w", err)
+		seen[p.ID] = true
+		t.words = append(t.words, strings.ToLower(p.Name))
+		if p.State != "" {
+			inStates[strings.ToLower(p.State)] = true
+		}
+		if name := strings.ToLower(p.City); name != "" && !knownCity[name] {
+			knownCity[name] = true
+			cityNames = append(cityNames, p.City)
+		}
+		switch p.Kind {
+		case "locality", "area", "landmark":
+			if len(t.localities) < maxLocalities {
+				t.localities = append(t.localities, p.ID)
+			}
+		case "city":
+			t.cities = append(t.cities, p.ID)
+		}
+	}
+	suggest := func(q string) error {
+		var res struct {
+			Items []place `json:"items"`
+		}
+		if err := getJSON(ctx, c, base+"/locations/suggest?q="+url.QueryEscape(q), &res); err != nil {
+			return err
 		}
 		for _, p := range res.Items {
-			if seen[p.ID] {
-				continue
-			}
-			seen[p.ID] = true
-			t.words = append(t.words, strings.ToLower(p.Name))
-			if p.State != "" {
-				inStates[strings.ToLower(p.State)] = true
-			}
-			switch p.Kind {
-			case "locality", "area", "landmark":
-				t.localities = append(t.localities, p.ID)
-			case "city":
-				t.cities = append(t.cities, p.ID)
-			}
+			add(p)
 		}
+		return nil
+	}
+	for _, q := range []string{"sa", "ko", "ma", "ra", "ba", "na", "ga", "pa", "de", "mu", "ch", "be", "hy", "pu", "ah", "ja", "lu", "ka"} {
+		if err := suggest(q); err != nil {
+			return nil, fmt.Errorf("loadtest: place suggestions: %w", err)
+		}
+	}
+	// The cities of the places found, by name: a visitor who types a city.
+	for i := 0; i < len(cityNames) && i < maxCityLookups; i++ {
+		_ = suggest(cityNames[i])
 	}
 	if len(t.localities) == 0 {
 		return nil, errors.New("loadtest: the server suggests no localities; is it seeded?")
@@ -324,25 +371,41 @@ func discover(ctx context.Context, c *http.Client, base string) (*target, error)
 			t.states = append(t.states, s.ID)
 		}
 	}
-	for _, place := range append(slices.Clone(t.cities), t.localities[:min(len(t.localities), 20)]...) {
+	search := func(placeID string) {
 		var page struct {
 			Items []struct {
 				ID string `json:"id"`
 			} `json:"items"`
-			NextCursor string `json:"nextCursor"`
+			NextCursor string  `json:"nextCursor"`
+			Nearby     []place `json:"nearbyLocalities"`
 		}
-		if err := getJSON(ctx, c, base+"/listings/search?placeId="+url.QueryEscape(place), &page); err != nil {
-			continue
+		if err := getJSON(ctx, c, base+"/listings/search?placeId="+url.QueryEscape(placeID), &page); err != nil {
+			return
 		}
 		for _, it := range page.Items {
 			t.listings = append(t.listings, it.ID)
 		}
 		if page.NextCursor != "" {
-			t.cursors = append(t.cursors, "/listings/search?placeId="+url.QueryEscape(place)+"&cursor="+url.QueryEscape(page.NextCursor))
+			t.cursors = append(t.cursors, "/listings/search?placeId="+url.QueryEscape(placeID)+"&cursor="+url.QueryEscape(page.NextCursor))
+		}
+		for _, p := range page.Nearby {
+			add(p)
 		}
 	}
-	if len(t.words) == 0 {
-		t.words = []string{"salt"}
+	first := append(slices.Clone(t.cities[:min(len(t.cities), maxCityLookups)]), t.localities[:min(len(t.localities), maxFirstSearches)]...)
+	searched := len(t.localities)
+	for _, placeID := range first {
+		search(placeID)
+	}
+	// The neighbouring localities those searches named, spread evenly.
+	if found := t.localities[min(searched, len(t.localities)):]; len(found) > 0 {
+		step := max(len(found)/maxMoreSearches, 1)
+		for i := 0; i < len(found) && i/step < maxMoreSearches; i += step {
+			search(found[i])
+		}
+	}
+	if len(t.listings) == 0 {
+		return nil, errors.New("loadtest: the searches show no listing; is the server seeded?")
 	}
 	return t, nil
 }

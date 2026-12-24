@@ -390,9 +390,142 @@ payment would stay pending and Razorpay would return it to the buyer.
 - `https://bricksmela.com/.well-known/security.txt` names security@bricksmela.com.
 - Acknowledge every report within 72 hours.
 
-## Load test (PERF-01, PERF-03, PERF-04)
+## 10. The check after every release: `bm check`
 
-Before launch and after every major change, on a test server seeded with
+One command tests the code and the server and ends in a certificate. The
+scripts are in `deploy/check`, one per part, each with its explanation at the
+top; the program that asks the questions and grades the answers is
+`cmd/check` (`internal/check`).
+
+```
+bm check              health, features, speed, security, code, load, certificate
+bm check --quick      the same without the load part, fewer timing samples
+bm check --full       tests under the race detector, more samples, 15 minute soak
+bm check --skip load  the run without one part (may be repeated)
+bm check code health  several parts, with a certificate of what ran
+bm check speed        one part by itself (bm check help has every option)
+bm check history      earlier runs and their scores
+bm check certificate  the certificate of the latest run again
+```
+
+The parts run in that order on purpose: the server is looked at before it is
+made to work. Health and speed are measured at rest; the tests and the load,
+which keep the processor busy, come after them.
+
+| Part | What it checks | Where it runs |
+|---|---|---|
+| `code` | gofmt, go vet, staticcheck, gosec, govulncheck, every unit and integration test | Containers of its own, with a throwaway PostgreSQL |
+| `health` | Containers, restarts, memory kills, release in service, memory, disk, load, PostgreSQL, Redis, backups, alerts, recorded uptime and errors | Reads the live server |
+| `features` | Each of the API's 158 routes answers as specified; public data; refusals; odd requests; both instances agree | Asks the live API, signed in as nobody |
+| `security` | TLS, headers, hidden paths, cross-site rules, forged tokens, hostile input, oversized requests | Asks the live API from outside |
+| `speed` | Median, p95 and p99 through Cloudflare and on each instance, the API's own time against the specification's targets, first request, smoothness | Asks the live API, one request at a time |
+| `load` | The stages below | A copy of the stack with test data (`docker-compose.bench.yml`), removed afterwards |
+
+The stages of the load part, in the order they run (`bm check load <stage>`
+runs one of them):
+
+| Stage | Kind of test | What it does | What it grades |
+|---|---|---|---|
+| `ramp` | Load, peak load and stress | The arrival rate rises in steps from 100 to 5,000 requests per second, with the mix of requests of real use, until the bench cannot hold a step | Errors and p95 at every step; the highest rate held (the capacity); the share of work on each instance |
+| `soak` | Endurance | A steady rate held for minutes (3, or 15 with `--full`) | Errors, answers that get slower, memory and goroutines that grow, restarts |
+| `k6` | Second opinion | The soak's rate once more, sent by k6 (`k6-mix.js`) instead of the built-in generator | k6's own errors and p95, and whether the two tools agree. When they do not, the certificate says so and neither is taken for right |
+| `spike` | Spike and recovery | From a quiet server straight to twice the capacity, with no ramp and no warm-up, and back | Requests left without any answer (a refusal with 503 is an answer), the speed of the answers given, restarts, and the seconds until the server is as fast as before |
+| `failover` | Fault | One of the two API instances is killed under load and started again | Requests lost, and whether both instances take work afterwards |
+| `limiter` | Abuse | One install asks 3,000 times in a row | It is slowed down, and the server does not fail while doing so |
+
+Two load tools are used on purpose. The built-in generator
+(`internal/loadtest`) sends at a fixed arrival rate and measures every
+request from the moment it was due, so a server that falls behind cannot
+hide it. k6 (Grafana k6, AGPL-3.0, run unchanged from its own image, pinned
+by digest in `deploy/check/lib.sh`) shares no code with it. The first time
+the stage runs, the server fetches the k6 image; when it cannot, the stage
+is a remark on the certificate, not a silent gap.
+
+What keeps the live services safe during a run:
+
+- The load never reaches them. It drives a copy, a Compose project of its
+  own (`bricksmela-check`) that is named on every command, on a network with
+  no way out, with a database of its own that is removed afterwards, however
+  the run ends.
+- The containers of the tests and of the bench have a quarter of a live
+  container's processor weight, so the live services are served first, and
+  they are the first the kernel stops if the server runs out of memory.
+- The tests are not started with under 8 GB of memory free, and the bench not
+  with under 14 GB, on a disk it could fill, on a busy server, or while the
+  live API serves more than 25 requests per second.
+- The live API is asked questions as a visitor who is not signed in: one
+  request at a time, under the lowest value the API's limits can be set to.
+  Nothing is signed in, created, changed or deleted.
+- The checkout is not changed: the check image is built from it, and Git is
+  only read.
+
+What a run does leave behind in the live data, as any visitor would: the
+listing pages it opens (about 25 a run, spread over up to 17 listings) count
+as views, and its searches (about 60) count in the statistics of the places
+searched. The health part runs `bm backup check`, which archives one segment
+of the write-ahead log, as PostgreSQL does every minute by itself.
+
+**The certificate** (`/var/lib/bricksmela/check/<run>/certificate.md`) scores
+eight areas, each from 0 to 100, and weighs them into one score:
+
+| Area | Weight |
+|---|---|
+| Correctness | 20 |
+| Security | 15 |
+| Speed | 15 |
+| Capacity under load | 15 |
+| Smoothness | 10 |
+| Stability | 10 |
+| Server health | 10 |
+| Load balance and failover | 5 |
+
+A check that passes earns its weight, one that needs attention half of it,
+one that fails nothing; a check that could not be made counts on neither
+side. The verdict is `CERTIFIED` (every area measured, nothing failed,
+nothing needs attention, 90 or more), `CERTIFIED WITH REMARKS` (nothing
+failed, 75 or more), `NOT CERTIFIED` (a check failed, or under 75) or
+`INCOMPLETE` (an area was not measured, as in a `--quick` run). A part that
+breaks down is booked as a failure, never as a pass, and so is a measurement
+that could not be made where one was expected: a test run that was stopped
+half way, a speed part that could time nothing, a part the server mostly
+rate limited, a failover stage in which nothing was killed.
+
+The command ends with 0 when no check failed and every part that was asked
+for ran, with 1 when a check failed or a part broke down, and with 3 when no
+check failed but a part was not run because the server was busy or short of
+room at that moment. So it can gate a release: only 0 is a pass.
+
+**The comparison with Google, Amazon and others** sets the server's
+measurements beside targets those companies have published: Google's RAIL
+response guidance and time-to-first-byte guidance, the example objective of
+the Google SRE book, the response-time agreement of Amazon's Dynamo paper,
+the uptime agreements of AWS, Google Cloud and Cloudflare, and the Apdex
+standard. Each row names its source. They are published targets, not
+measurements of those companies' systems, and the certificate lists what a
+single server cannot have whatever it measures: several regions, automatic
+failover to another machine, and capacity that grows by itself.
+
+Reading a result:
+
+- A failed check names what was measured and what was wanted. Fix it, then
+  run that part again (`bm check <part>`) before the whole run.
+- The load figures are a lower bound: the load generator runs on the same
+  server and takes part of its processor. The steps the bench could not hold
+  are failed checks, and the highest rate it held is on the certificate.
+- Until listings exist on the live server, the checks that need one (a real
+  search, listing details, their timings) are reported as not measured.
+- `health` reports uptime and server errors from the monitoring history, so
+  both need monitoring to have been running. A minute monitoring holds no
+  record of counts as down.
+- A route whose feature is switched off in Settings is left out and named in
+  a remark: a setting is not a fault.
+- The findings of every run are in `/var/lib/bricksmela/check/<run>/`. They
+  belong to root and everyone on the server may read them.
+
+## Load test against another server (PERF-01, PERF-03, PERF-04)
+
+`bm check load` (section 10) is the load test of this server. The tool below
+drives a server by its address, for a separate test server seeded with
 realistic data (never production). Every request comes from one machine, so
 raise `rate.scrapePer5Minutes`, `rate.searchPerMinute`, `rate.suggestionsPerMinute`
 and `rate.detailsPerMinute` there first, or run the tool from several machines:

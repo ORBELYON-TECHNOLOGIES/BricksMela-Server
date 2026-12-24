@@ -1,0 +1,7 @@
+# Build context of deploy/check/Dockerfile. Unlike the release image, this
+# one needs the tests, the migrations and API.md (a test holds the document
+# to the routes); it never needs the server's settings, secrets or
+# certificates, which live under deploy.
+.git
+deploy
+safety
