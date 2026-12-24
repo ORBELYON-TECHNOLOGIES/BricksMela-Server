@@ -9,6 +9,9 @@
 #   ... --before-release      leaves out what "bm release" makes itself: the
 #                             images and the logins of the database roles
 #
+# A service named in BM_PROVIDERS_LATER (whatsapp, payments) is shown as
+# "later" and is not counted as missing: the release goes ahead without it.
+#
 # It ends with an error when something of the stage asked for is missing.
 # The API is the final judge of its own settings and refuses to start with
 # the missing one named (internal/platform/config/config.go, productionChecks);
@@ -35,6 +38,26 @@ missing=0
 good() { $quiet || printf '    %sok%s       %s\n' "$c_green" "$c_off" "$1"; }
 bad()  { printf '    %smissing%s  %s\n          fix: %s\n' "$c_red" "$c_off" "$1" "$2"; missing=$((missing + 1)); }
 note() { $quiet || printf '    %snote%s     %s\n' "$c_yellow" "$c_off" "$1"; }
+
+# The services the owner set aside to connect later (BM_PROVIDERS_LATER).
+later="$(sed -n 's/^BM_PROVIDERS_LATER=//p' "$ENV_FILE" 2>/dev/null | tail -n 1)"
+later=",${later//[[:space:]]/},"
+waiting=()
+set_aside() { [[ "$later" == *",$1,"* ]]; }
+# Shows a service that waits: its name, what does not work until then, and
+# the commands that connect it.
+wait_for() {
+  waiting+=("$1")
+  $quiet || printf '    %slater%s    %s\n          until then: %s\n          connect: %s\n' "$c_yellow" "$c_off" "$1" "$2" "$3"
+}
+# The setting's value, empty when it is not set.
+setting() { sed -n "s/^$1=//p" "$ENV_FILE" 2>/dev/null | tail -n 1; }
+# What BM_PROVIDERS_LATER holds once the named service is taken out.
+later_without() {
+  local rest="${later//,$1,/,}"
+  rest="${rest#,}"
+  printf '%s' "${rest%,}"
+}
 
 # A file that must exist and hold something.
 need_file() {
@@ -82,31 +105,62 @@ check_app() {
   done
   $before_release || need_file "$SECRETS_DIR/db_url" "secret db_url (the application's database role)" "bm db roles"
   # Given by the owner, from each provider's dashboard.
-  for name in r2_access_key r2_secret_key zeptomail_token whatsapp_token turnstile_secret google_service_account.json; do
+  for name in r2_access_key r2_secret_key zeptomail_token turnstile_secret google_service_account.json; do
     need_file "$SECRETS_DIR/$name" "secret $name" "bm secret $name"
   done
-  # One gateway takes payments (BM_PAYMENT_GATEWAY); only its keys are required.
-  local gateway
-  gateway="$(sed -n 's/^BM_PAYMENT_GATEWAY=//p' "$ENV_FILE" 2>/dev/null | tail -n 1)"
-  if [[ "${gateway:-cashfree}" == razorpay ]]; then
-    need_file "$SECRETS_DIR/razorpay_key_secret" "secret razorpay_key_secret" "bm secret razorpay_key_secret"
-    need_file "$SECRETS_DIR/razorpay_webhook_secret" "secret razorpay_webhook_secret" "bm secret razorpay_webhook_secret"
+  if set_aside whatsapp; then
+    if [[ -s "$SECRETS_DIR/whatsapp_token" && -n "$(setting BM_WHATSAPP_PHONE_NUMBER_ID)" && -n "$(setting BM_WHATSAPP_TEMPLATE)" ]]; then
+      bad "WhatsApp is connected and still named in BM_PROVIDERS_LATER" "bm env set BM_PROVIDERS_LATER \"$(later_without whatsapp)\""
+    else
+      wait_for "WhatsApp" "nobody can verify a number, so nobody can post a listing or send interest" \
+        "bm secret whatsapp_token, bm env set BM_WHATSAPP_PHONE_NUMBER_ID and BM_WHATSAPP_TEMPLATE"
+    fi
   else
-    need_file "$SECRETS_DIR/cashfree_secret_key" "secret cashfree_secret_key" "bm secret cashfree_secret_key"
+    need_file "$SECRETS_DIR/whatsapp_token" "secret whatsapp_token" "bm secret whatsapp_token"
+  fi
+  # One gateway takes payments (BM_PAYMENT_GATEWAY); only its keys are required.
+  local gateway gateway_secrets gateway_setting gateway_ready=true
+  gateway="$(setting BM_PAYMENT_GATEWAY)"
+  if [[ "${gateway:-cashfree}" == razorpay ]]; then
+    gateway_secrets="razorpay_key_secret razorpay_webhook_secret"
+    gateway_setting=BM_RAZORPAY_KEY_ID
+  else
+    gateway_secrets="cashfree_secret_key"
+    gateway_setting=BM_CASHFREE_APP_ID
+  fi
+  if set_aside payments; then
+    for name in $gateway_secrets; do [[ -s "$SECRETS_DIR/$name" ]] || gateway_ready=false; done
+    [[ -n "$(setting "$gateway_setting")" ]] || gateway_ready=false
+    if $gateway_ready; then
+      bad "the payment gateway is connected and still named in BM_PROVIDERS_LATER" "bm env set BM_PROVIDERS_LATER \"$(later_without payments)\""
+    else
+      wait_for "Online payment (${gateway:-cashfree})" "nobody can pay for a plan online" \
+        "bm secret ${gateway_secrets// /, bm secret }, bm env set $gateway_setting"
+    fi
+  else
+    for name in $gateway_secrets; do need_file "$SECRETS_DIR/$name" "secret $name" "bm secret $name"; done
   fi
   # Every secret the Compose file mounts must exist, even for a provider that
-  # is switched off, whose file stays empty.
+  # is switched off or set aside for later, whose file stays empty.
   for name in cashfree_secret_key razorpay_key_secret razorpay_webhook_secret msg91_authkey setu_client_secret; do
     [[ -e "$SECRETS_DIR/$name" ]] || bad "secret file $name (may be empty)" "bm secrets"
   done
+  if set_aside whatsapp && [[ ! -e "$SECRETS_DIR/whatsapp_token" ]]; then
+    bad "secret file whatsapp_token (may be empty)" "bm secrets"
+  fi
 
   if [[ -f "$ENV_FILE" ]]; then
     for name in BM_PUBLIC_BASE_URL BM_WEBSITE_BASE_URL BM_CDN_BASE_URL BM_APPCHECK_PROJECT_NUMBER BM_FCM_PROJECT_ID \
-      BM_MAIL_FROM BM_WHATSAPP_PHONE_NUMBER_ID BM_WHATSAPP_TEMPLATE BM_R2_ACCOUNT_ID BM_R2_PUBLIC_BUCKET \
-      BM_R2_PRIVATE_BUCKET BM_R2_UPLOAD_BUCKET BM_PASSWORD_DENYLIST_FILE; do
+      BM_MAIL_FROM BM_R2_ACCOUNT_ID BM_R2_PUBLIC_BUCKET BM_R2_PRIVATE_BUCKET BM_R2_UPLOAD_BUCKET \
+      BM_PASSWORD_DENYLIST_FILE; do
       need_setting "$name"
     done
-    if [[ "${gateway:-cashfree}" == razorpay ]]; then need_setting BM_RAZORPAY_KEY_ID; else need_setting BM_CASHFREE_APP_ID; fi
+    set_aside whatsapp || { need_setting BM_WHATSAPP_PHONE_NUMBER_ID; need_setting BM_WHATSAPP_TEMPLATE; }
+    set_aside payments || need_setting "$gateway_setting"
+    for name in ${later//,/ }; do
+      [[ "$name" == whatsapp || "$name" == payments ]] ||
+        bad "BM_PROVIDERS_LATER names \"$name\", which cannot wait (whatsapp or payments)" "bm env set BM_PROVIDERS_LATER <whatsapp,payments>"
+    done
   fi
 
   if [[ -f "$DEPLOY_DIR/password-denylist.txt" ]]; then
@@ -153,3 +207,7 @@ if [[ $missing -gt 0 ]]; then
   exit 1
 fi
 if $quiet; then ok "pre-flight check passed ($stage)"; else printf '\n%sReady.%s\n' "$c_green" "$c_off"; fi
+if [[ ${#waiting[@]} -gt 0 ]]; then
+  list="$(printf '%s, ' "${waiting[@]}")"
+  warn "set aside for later (BM_PROVIDERS_LATER): ${list%, }.  bm doctor app  shows what waits on each"
+fi

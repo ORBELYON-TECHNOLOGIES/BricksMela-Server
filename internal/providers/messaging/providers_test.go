@@ -232,7 +232,7 @@ func TestFCM(t *testing.T) {
 	}
 	msg := f.json(t)["message"].(map[string]any)
 	if f.req.URL.String() != "https://fcm.googleapis.com/v1/projects/bm-prod/messages:send" || f.req.Header.Get("Authorization") != "Bearer fcm-token" ||
-		msg["token"] != "device-1" || msg["data"].(map[string]any)["listingId"] != "L1" {
+		msg["fid"] != "device-1" || msg["token"] != nil || msg["data"].(map[string]any)["listingId"] != "L1" {
 		t.Fatalf("push request: %s %s", f.req.URL, f.sent)
 	}
 	for _, gone := range []fake{{status: 404}, {status: 400, body: `{"error":{"status":"INVALID_ARGUMENT"}}`}, {status: 403, body: `"UNREGISTERED"`}} {

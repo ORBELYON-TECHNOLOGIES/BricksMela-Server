@@ -63,6 +63,9 @@ func run() error {
 		return err
 	}
 	slog.Info("worker started", "version", cfg.Version, "built", config.BuildVersion(), "startup_ms", time.Since(started).Milliseconds())
+	for _, p := range cfg.ProvidersLater {
+		slog.Warn("a service is set aside for later: what depends on it answers that it is not available", "service", p)
+	}
 	if b := config.BuildVersion(); b != cfg.Version {
 		slog.Warn("BM_VERSION is not the version this binary was built as", "version", cfg.Version, "built", b)
 	}

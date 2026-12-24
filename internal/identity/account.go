@@ -91,7 +91,7 @@ func (s *Service) RequestWhatsAppCode(ctx context.Context, p auth.Principal, num
 	err = s.d.WhatsApp.SendCode(sendCtx, "91"+n, code)
 	switch {
 	case errors.Is(err, messaging.ErrNotConfigured):
-		return apperr.New(apperr.Unavailable)
+		return apperr.Msg(apperr.Unavailable, "Number verification on WhatsApp is not available yet. Please try again later.")
 	case errors.Is(err, messaging.ErrInvalidRecipient):
 		return apperr.Field("number", "This number does not use WhatsApp.")
 	case err != nil:

@@ -52,7 +52,7 @@ make redis_exporter.json printf '{"redis://redis:6379":"%s"}' "$(cat redis_passw
 
 # The Compose file mounts every provider's secret, so each needs a file: it
 # stays empty until the owner stores the real value.
-for name in cashfree_secret_key razorpay_key_secret razorpay_webhook_secret msg91_authkey setu_client_secret; do
+for name in whatsapp_token cashfree_secret_key razorpay_key_secret razorpay_webhook_secret msg91_authkey setu_client_secret; do
   [[ -e "$name" ]] || { : > "$name"; chmod 444 "$name"; }
 done
 

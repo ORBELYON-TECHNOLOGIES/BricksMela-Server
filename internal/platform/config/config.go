@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -124,6 +125,12 @@ type Config struct {
 
 	TurnstileSecret string
 
+	// ProvidersLater names the outside services that are deliberately not
+	// connected yet (BM_PROVIDERS_LATER: "whatsapp", "payments"). Production
+	// starts without their keys, and what depends on them answers that it
+	// is not available. A service that is not named here must be complete.
+	ProvidersLater []string
+
 	// PaymentGateway takes every new online payment: "cashfree" (now) or
 	// "razorpay" (after the move to the company). There is no fallback. The
 	// other gateway's keys are needed only while it still serves payments,
@@ -219,6 +226,7 @@ func Load() (*Config, error) {
 		CDNBaseURL:      strings.TrimRight(get("BM_CDN_BASE_URL", ""), "/"),
 		TurnstileSecret: sec("BM_TURNSTILE_SECRET"),
 
+		ProvidersLater:        list("BM_PROVIDERS_LATER"),
 		PaymentGateway:        get("BM_PAYMENT_GATEWAY", "cashfree"),
 		RazorpayKeyID:         get("BM_RAZORPAY_KEY_ID", ""),
 		RazorpayKeySecret:     sec("BM_RAZORPAY_KEY_SECRET"),
@@ -319,10 +327,24 @@ func Mail() (MailSettings, error) {
 	return m, nil
 }
 
+// Services that BM_PROVIDERS_LATER can name.
+const (
+	ProviderWhatsApp = "whatsapp"
+	ProviderPayments = "payments"
+)
+
+// Later reports whether the service was set aside to be connected later.
+func (c *Config) Later(provider string) bool { return slices.Contains(c.ProvidersLater, provider) }
+
 // productionChecks refuses insecure or incomplete production configuration
 // rather than discovering it from a failed user request.
 func (c *Config) productionChecks() []error {
 	var errs []error
+	for _, p := range c.ProvidersLater {
+		if p != ProviderWhatsApp && p != ProviderPayments {
+			errs = append(errs, fmt.Errorf("BM_PROVIDERS_LATER %q is not a service that can wait (whatsapp or payments)", p))
+		}
+	}
 	need := map[string]string{
 		"BM_PUBLIC_BASE_URL":          c.PublicBaseURL,
 		"BM_WEBSITE_BASE_URL":         c.WebsiteBaseURL,
@@ -343,6 +365,16 @@ func (c *Config) productionChecks() []error {
 		"BM_FCM_PROJECT_ID":           c.FCMProjectID,
 		"BM_PASSWORD_DENYLIST_FILE":   c.PasswordDenylistFile,
 	}
+	// A service set aside for later is left out whole, and it leaves the
+	// list by being completed: a connected service is never still named.
+	if c.Later(ProviderWhatsApp) {
+		if c.WhatsAppPhoneNumberID != "" && c.WhatsAppToken != "" && c.WhatsAppTemplate != "" {
+			errs = append(errs, errors.New("WhatsApp is connected: take whatsapp out of BM_PROVIDERS_LATER"))
+		}
+		delete(need, "BM_WHATSAPP_PHONE_NUMBER_ID")
+		delete(need, "BM_WHATSAPP_TOKEN")
+		delete(need, "BM_WHATSAPP_TEMPLATE")
+	}
 	for name, v := range need {
 		if v == "" {
 			errs = append(errs, fmt.Errorf("%s is required in production", name))
@@ -362,17 +394,24 @@ func (c *Config) productionChecks() []error {
 	}
 	// The active gateway must be fully set up; a gateway is never half set
 	// up or pointed at its sandbox.
+	var gatewayReady bool
+	var gatewayNeeds string
 	switch c.PaymentGateway {
 	case "cashfree":
-		if c.CashfreeAppID == "" || c.CashfreeSecretKey == "" {
-			errs = append(errs, errors.New("BM_CASHFREE_APP_ID and BM_CASHFREE_SECRET_KEY are required: Cashfree takes payments"))
-		}
+		gatewayReady = c.CashfreeAppID != "" && c.CashfreeSecretKey != ""
+		gatewayNeeds = "BM_CASHFREE_APP_ID and BM_CASHFREE_SECRET_KEY are required: Cashfree takes payments"
 	case "razorpay":
-		if c.RazorpayKeyID == "" || c.RazorpayKeySecret == "" || c.RazorpayWebhookSecret == "" {
-			errs = append(errs, errors.New("BM_RAZORPAY_KEY_ID, BM_RAZORPAY_KEY_SECRET and BM_RAZORPAY_WEBHOOK_SECRET are required: Razorpay takes payments"))
-		}
+		gatewayReady = c.RazorpayKeyID != "" && c.RazorpayKeySecret != "" && c.RazorpayWebhookSecret != ""
+		gatewayNeeds = "BM_RAZORPAY_KEY_ID, BM_RAZORPAY_KEY_SECRET and BM_RAZORPAY_WEBHOOK_SECRET are required: Razorpay takes payments"
 	default:
 		errs = append(errs, fmt.Errorf("BM_PAYMENT_GATEWAY %q is not a payment gateway (cashfree or razorpay)", c.PaymentGateway))
+	}
+	switch {
+	case gatewayNeeds == "":
+	case c.Later(ProviderPayments) && gatewayReady:
+		errs = append(errs, errors.New("the payment gateway is connected: take payments out of BM_PROVIDERS_LATER"))
+	case !c.Later(ProviderPayments) && !gatewayReady:
+		errs = append(errs, errors.New(gatewayNeeds))
 	}
 	if (c.CashfreeAppID == "") != (c.CashfreeSecretKey == "") {
 		errs = append(errs, errors.New("BM_CASHFREE_APP_ID and BM_CASHFREE_SECRET_KEY are set together or not at all"))

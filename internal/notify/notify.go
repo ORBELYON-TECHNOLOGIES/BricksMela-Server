@@ -10,6 +10,7 @@ import (
 	"errors"
 	"html"
 	"log/slog"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -42,6 +43,18 @@ type PushArgs struct {
 }
 
 func (PushArgs) Kind() string { return "push" }
+
+// data is what the app receives with the message: the values of the push
+// and its type, by which the app chooses the screen a tap opens.
+func (a PushArgs) data() map[string]string {
+	if a.Type == "" {
+		return a.Data
+	}
+	out := make(map[string]string, len(a.Data)+1)
+	maps.Copy(out, a.Data)
+	out["type"] = a.Type
+	return out
+}
 
 func (PushArgs) InsertOpts() river.InsertOpts {
 	return river.InsertOpts{Queue: jobs.QueueUrgent, MaxAttempts: 5}
@@ -178,13 +191,14 @@ func (w *PushWorker) Work(ctx context.Context, job *river.Job[PushArgs]) error {
 	sentKey := func(session string) string { return "push:sent:" + strconv.FormatInt(job.ID, 10) + ":" + session }
 	var failed error
 	var sent []string
+	data := a.data()
 	for _, dv := range devices {
 		if job.Attempt > 1 {
 			if _, done, err := d.KV.Get(ctx, sentKey(dv.session)); err == nil && done {
 				continue
 			}
 		}
-		err := d.Push.Send(ctx, messaging.Push{Token: dv.token, Title: a.Title, Body: a.Body, Data: a.Data})
+		err := d.Push.Send(ctx, messaging.Push{Token: dv.token, Title: a.Title, Body: a.Body, Data: data})
 		switch {
 		case errors.Is(err, messaging.ErrInvalidRecipient):
 			// The app was uninstalled or the token rotated: forget it.

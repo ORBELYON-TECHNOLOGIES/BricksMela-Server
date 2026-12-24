@@ -74,6 +74,51 @@ func TestProductionRequiresEverything(t *testing.T) {
 	}
 }
 
+// A service named in BM_PROVIDERS_LATER may be missing in production; one
+// that is not named must be complete, and a complete one is never named.
+func TestProvidersSetAsideForLater(t *testing.T) {
+	check := func(later string, set map[string]string) string {
+		baseEnv(t)
+		t.Setenv("BM_ENV", "production")
+		t.Setenv("BM_PROVIDERS_LATER", later)
+		for name, value := range set {
+			t.Setenv(name, value)
+		}
+		_, err := Load()
+		if err == nil {
+			t.Fatal("incomplete production config accepted")
+		}
+		return err.Error()
+	}
+	whatsApp := map[string]string{"BM_WHATSAPP_PHONE_NUMBER_ID": "1", "BM_WHATSAPP_TOKEN": "t", "BM_WHATSAPP_TEMPLATE": "otp"}
+	cashfree := map[string]string{"BM_CASHFREE_APP_ID": "app", "BM_CASHFREE_SECRET_KEY": "key"}
+
+	none := check("", nil)
+	if !strings.Contains(none, "BM_WHATSAPP_TOKEN") || !strings.Contains(none, "BM_CASHFREE_SECRET_KEY") {
+		t.Errorf("nothing set aside, yet not required: %v", none)
+	}
+	both := check("whatsapp, payments", nil)
+	if strings.Contains(both, "WHATSAPP") || strings.Contains(both, "CASHFREE") {
+		t.Errorf("set aside, yet required: %v", both)
+	}
+	// Everything else is as strict as before.
+	if !strings.Contains(both, "BM_ZEPTOMAIL_TOKEN") || !strings.Contains(both, "BM_FCM_PROJECT_ID") {
+		t.Errorf("another service stopped being required: %v", both)
+	}
+	if one := check("whatsapp", nil); strings.Contains(one, "WHATSAPP") || !strings.Contains(one, "BM_CASHFREE_SECRET_KEY") {
+		t.Errorf("only WhatsApp was set aside: %v", one)
+	}
+	if got := check("whatsapp", whatsApp); !strings.Contains(got, "take whatsapp out of BM_PROVIDERS_LATER") {
+		t.Errorf("connected WhatsApp still named: %v", got)
+	}
+	if got := check("payments", cashfree); !strings.Contains(got, "take payments out of BM_PROVIDERS_LATER") {
+		t.Errorf("connected gateway still named: %v", got)
+	}
+	if got := check("whatsapp,email", nil); !strings.Contains(got, `BM_PROVIDERS_LATER "email"`) {
+		t.Errorf("email cannot wait: %v", got)
+	}
+}
+
 // The active payment gateway decides which keys production needs; an
 // unknown gateway is refused.
 func TestProductionPaymentGateway(t *testing.T) {

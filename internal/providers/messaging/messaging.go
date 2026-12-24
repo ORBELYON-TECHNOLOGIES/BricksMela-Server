@@ -72,6 +72,8 @@ type DocumentSender interface {
 
 // Push is one notification. Phone numbers never go in a notification (AUTH-11).
 type Push struct {
+	// Token is the address the app registered for the device: the Firebase
+	// Installation ID of that install of the app.
 	Token string
 	Title string
 	Body  string
@@ -470,7 +472,9 @@ func (m *MSG91) flow(ctx context.Context, e164, templateID string, vars map[stri
 
 // FCM
 
-// FCM sends push notifications through Firebase Cloud Messaging HTTP v1.
+// FCM sends push notifications through Firebase Cloud Messaging HTTP v1. A
+// device is addressed by its Firebase Installation ID (the "fid" field),
+// which replaced registration tokens.
 type FCM struct {
 	ProjectID string
 	Tokens    oauth2.TokenSource
@@ -491,7 +495,7 @@ func (f *FCM) Send(ctx context.Context, p Push) error {
 	}
 	msg := map[string]any{
 		"message": map[string]any{
-			"token":        p.Token,
+			"fid":          p.Token,
 			"notification": map[string]string{"title": p.Title, "body": p.Body},
 			"data":         p.Data,
 			"android":      map[string]any{"priority": "HIGH"},

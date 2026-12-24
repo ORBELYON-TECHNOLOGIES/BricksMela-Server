@@ -76,6 +76,12 @@ func TestSearchExtras(t *testing.T) {
 	if !found {
 		t.Fatalf("no saved-search alert among %+v", e.Push.Sent)
 	}
+	// The app opens the listing from the type and the listing named beside it.
+	for _, m := range e.Push.Sent {
+		if m.Data["savedSearchId"] != "" && (m.Data["type"] != "savedSearch" || m.Data["listingId"] == "") {
+			t.Fatalf("saved-search alert without its type or listing: %+v", m.Data)
+		}
+	}
 	list := tenant.Do(http.MethodGet, "/me/saved-searches", nil, "").Must(t, http.StatusOK)
 	if !strings.Contains(string(list.Raw), savedID) {
 		t.Fatalf("saved list: %s", list.Raw)

@@ -341,6 +341,25 @@ before the first release. When it fails it prints the provider's status and
 error codes: 401 or `SERR_157` is a wrong token or a token of another agent,
 a code on `from` is a sender address the agent may not use.
 
+Connecting a service after the release: WhatsApp and the payment gateway
+can wait, nothing else can. `bm env set BM_PROVIDERS_LATER whatsapp,payments`
+names them, `bm doctor` then shows them as "later" and the release goes
+ahead. Until they are connected:
+
+- without WhatsApp nobody can verify a number, so nobody can post a listing
+  or send interest; the app says that number verification is not available;
+- without the payment gateway nobody can pay for a plan online; the app says
+  that online payment is not available.
+
+Sign-up, sign-in, search, listing pages, saved searches, email and push work
+without them. To connect one, store its keys (`bm secret whatsapp_token`,
+`bm env set BM_WHATSAPP_PHONE_NUMBER_ID` and `BM_WHATSAPP_TEMPLATE`; or
+`bm secret cashfree_secret_key` and `bm env set BM_CASHFREE_APP_ID`), take
+its name out of `BM_PROVIDERS_LATER` with `bm env set`, and run `bm deploy`.
+`bm doctor` names a service that is connected and still listed, and the API
+refuses to start with it, so the list never hides a working service. The API
+and the worker log one warning per listed service at every start.
+
 Razorpay, when it is switched on: set the account to capture payments
 automatically (Account and Settings, Payment capture). The server counts a
 payment only when Razorpay reports it captured. With manual capture every
