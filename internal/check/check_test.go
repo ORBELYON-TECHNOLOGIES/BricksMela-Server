@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -566,6 +567,45 @@ func TestLoadStages(t *testing.T) {
 	}
 	if _, ok := r.Values["load.recovery.seconds"]; !ok {
 		t.Error("the recovery time was not recorded")
+	}
+}
+
+// Every Compose file gives a container the same limit for memory and for
+// memory and swap together, on the next line: Docker refuses a container
+// whose second limit is the smaller, and says so only when it creates it.
+func TestComposeMemoryLimits(t *testing.T) {
+	files, err := filepath.Glob("../../deploy/docker-compose*.yml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files = append(files, "../../deploy/check/docker-compose.bench.yml")
+	if _, err := os.Stat(files[len(files)-1]); err != nil {
+		t.Skip("the deploy folder is not part of this build")
+	}
+	limits := 0
+	for _, file := range files {
+		text, err := os.ReadFile(file) // #nosec G304 -- the project's own Compose files
+		if err != nil {
+			t.Fatal(err)
+		}
+		lines := strings.Split(string(text), "\n")
+		for i, line := range lines {
+			limit, ok := strings.CutPrefix(strings.TrimSpace(line), "mem_limit:")
+			if !ok {
+				continue
+			}
+			limits++
+			next := ""
+			if i+1 < len(lines) {
+				next = strings.TrimSpace(lines[i+1])
+			}
+			if next != "memswap_limit:"+limit {
+				t.Errorf("%s, line %d: mem_limit:%s is followed by %q", filepath.Base(file), i+1, limit, next)
+			}
+		}
+	}
+	if limits < 10 {
+		t.Errorf("%d memory limits found in %d files: the files are not read as expected", limits, len(files))
 	}
 }
 

@@ -116,6 +116,12 @@ upstream() { awk '/^ *upstream api \{/ { on = 1 } on { print } on && /^ *\}/ { e
   || die "the \"upstream api\" block of deploy/check/nginx.bench.conf differs from deploy/nginx.conf: copy it over, so the bench balances as the live server does"
 ok "the bench balances as the live Nginx does"
 
+# Docker refuses a container whose limit of memory and swap together is
+# under its limit of memory, and it says so only when that container is
+# created, after the test data is loaded. Found here, it costs nothing.
+uneven="$(awk '/^ *mem_limit:/ { m = $2; n = NR; getline; if ($1 != "memswap_limit:" || $2 != m) printf "line %d ", n }' "$CHECK_DIR/docker-compose.bench.yml")"
+[[ -z "$uneven" ]] || die "deploy/check/docker-compose.bench.yml, ${uneven% }: memswap_limit must follow mem_limit and equal it"
+
 # Room for the bench. In memory: its database with shared_buffers of 3 GB,
 # two API instances and the load tools. On disk: the test data and its log,
 # which grow with the number of listings. The live database writes to the
